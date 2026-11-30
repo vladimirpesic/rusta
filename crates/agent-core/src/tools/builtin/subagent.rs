@@ -101,13 +101,21 @@ pub(crate) fn spawn_with_profile(
         .subagent_mcp_guidance
         .as_deref()
         .filter(|guidance| guidance.for_tools(mcp).is_some());
-    if let Some(text) = guidance.and_then(|guidance| guidance.for_tools(mcp)) {
+    let guidance_text = guidance.and_then(|guidance| guidance.for_tools(mcp));
+    if let Some(text) = guidance_text {
         system_prompt.truncate(system_prompt.trim_end().len());
         system_prompt.push_str("\n\n");
         system_prompt.push_str(text.trim());
         system_prompt.push('\n');
     }
+    let fingerprint = ctx
+        .subagent_prompt
+        .as_ref()
+        .and_then(|prompt| prompt.fingerprint(role, guidance_text));
     let mut agent = Agent::spawn_child(ctx, system_prompt, llm);
+    // A resumed sub-agent is sent its recorded prompt when its own is built
+    // from the same.
+    agent.set_system_prompt_fingerprint(fingerprint);
     agent.set_tools_reminder(guidance.map(|guidance| guidance.reminder.clone()));
     if !profile.allowed_tools.is_empty() {
         let allowed: std::collections::HashSet<String> =

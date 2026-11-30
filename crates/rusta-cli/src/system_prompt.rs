@@ -2,7 +2,11 @@
 //! the environment and the project.
 //!
 //! The prompt holds nothing that changes during a session — not even the
-//! date, which arrives in reminders — so its prefix stays cacheable.
+//! date, which arrives in reminders — so its prefix stays cacheable. Its
+//! folder listings do change between runs, so a prompt carries a fingerprint
+//! of everything else it was built from: a resumed conversation whose
+//! recorded prompt has the same fingerprint is sent that prompt again, as it
+//! was, and the provider's cache still holds the conversation.
 
 use std::path::{Path, PathBuf};
 
@@ -68,10 +72,41 @@ pub fn render(parts: &PromptParts<'_>) -> String {
 /// sub-agent gets in the form for its own tools.
 #[must_use]
 pub fn render_for_subagents(parts: &PromptParts<'_>) -> agent_core::prompt::SubagentPrompt {
+    let (head, tail) = render_halves_for_subagents(parts);
+    agent_core::prompt::SubagentPrompt::new(head, tail)
+}
+
+/// The sub-agents' prompt around its role slot ([`render_for_subagents`]).
+fn render_halves_for_subagents(parts: &PromptParts<'_>) -> (String, String) {
     let (head, tail) = halves();
-    agent_core::prompt::SubagentPrompt::new(
+    (
         format!("{head}\n"),
         format!("\n{}", fill(tail, parts, None, &[])),
+    )
+}
+
+/// The fingerprints of the session's prompt and of its sub-agents' template:
+/// of what they are built from, the folder listings left out, which change
+/// with every file written ([`agent_core::records::RecordedPrompt`]).
+fn fingerprints(parts: &PromptParts<'_>) -> (String, String) {
+    let project = ProjectContext {
+        cwd_listing: None,
+        additional_dirs: parts
+            .project
+            .additional_dirs
+            .iter()
+            .map(|(dir, _)| (dir.clone(), String::new()))
+            .collect(),
+        ..parts.project.clone()
+    };
+    let unlisted = PromptParts {
+        project: &project,
+        ..*parts
+    };
+    let (head, tail) = render_halves_for_subagents(&unlisted);
+    (
+        agent_core::prompt::prompt_fingerprint(&[&render(&unlisted)]),
+        agent_core::prompt::prompt_fingerprint(&[&head, &tail]),
     )
 }
 
@@ -180,7 +215,8 @@ pub fn build(cli: &Cli, config: &Config, profiles: &ProfileRegistry) -> Result<B
         extra_sections: &extra,
     };
     let text = render(&parts);
-    let subagent_prompt = render_for_subagents(&parts);
+    let (fingerprint, subagent_fingerprint) = fingerprints(&parts);
+    let subagent_prompt = render_for_subagents(&parts).with_fingerprint(subagent_fingerprint);
     let warnings = project
         .truncated
         .iter()
@@ -196,6 +232,7 @@ pub fn build(cli: &Cli, config: &Config, profiles: &ProfileRegistry) -> Result<B
         .collect();
     Ok(Built {
         text,
+        fingerprint,
         subagent_prompt,
         warnings,
         mcp_guidance,
@@ -207,6 +244,9 @@ pub fn build(cli: &Cli, config: &Config, profiles: &ProfileRegistry) -> Result<B
 #[derive(Debug)]
 pub struct Built {
     pub text: String,
+    /// What the prompt was built from, its folder listings left out
+    /// ([`agent_core::records::RecordedPrompt::fingerprint`]).
+    pub fingerprint: String,
     /// The same prompt as the session's sub-agents get it.
     pub subagent_prompt: agent_core::prompt::SubagentPrompt,
     /// Instruction files cut to fit the budget, one line each.
@@ -222,6 +262,48 @@ pub struct Built {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt's fingerprints follow what it is built from, but not the
+    /// folder listings, which change with every file written: a resume after
+    /// one is sent its recorded prompt.
+    #[test]
+    fn fingerprints_leave_the_listings_out() {
+        let cwd = PathBuf::from("/work/app");
+        let with = |project: &ProjectContext| {
+            fingerprints(&PromptParts {
+                cwd: &cwd,
+                role: None,
+                project,
+                extra_sections: &[],
+            })
+        };
+        let base = ProjectContext {
+            cwd_listing: Some("notes.txt (11.0B)".into()),
+            additional_dirs: vec![(PathBuf::from("/work/shared"), "lib.rs (300.0B)".into())],
+            ..project()
+        };
+        let grown = ProjectContext {
+            cwd_listing: Some("notes.txt (17.0B)\nnew.rs (1.0KB)".into()),
+            additional_dirs: vec![(PathBuf::from("/work/shared"), "lib.rs (310.0B)".into())],
+            ..base.clone()
+        };
+        assert_eq!(with(&base), with(&grown));
+        let instructed = ProjectContext {
+            instructions: Some("Run `cargo nextest`.".into()),
+            ..base.clone()
+        };
+        assert_ne!(with(&base).0, with(&instructed).0);
+        assert_ne!(with(&base).1, with(&instructed).1);
+        let elsewhere = ProjectContext {
+            additional_dirs: vec![(PathBuf::from("/work/other"), "lib.rs (300.0B)".into())],
+            ..base.clone()
+        };
+        assert_ne!(
+            with(&base).0,
+            with(&elsewhere).0,
+            "the folders themselves count"
+        );
+    }
 
     fn project() -> ProjectContext {
         ProjectContext {

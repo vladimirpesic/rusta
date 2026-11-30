@@ -516,6 +516,55 @@ async fn tools_run_in_the_given_cwd() {
     assert!(!started_in.path().join("where.txt").exists());
 }
 
+/// `/new` in the REPL ends the conversation in the records at once: a later
+/// `--resume` continues the new one, even though no turn followed it.
+#[tokio::test]
+async fn new_in_the_repl_holds_across_a_resume() {
+    let server = mock_endpoint("done").await;
+    let home = tempfile::tempdir().unwrap();
+    let workdir = tempfile::tempdir().unwrap();
+    let base_url = server.uri();
+    let session = [
+        "--provider",
+        "kimi",
+        "--base-url",
+        &base_url,
+        "--session",
+        "s",
+    ];
+
+    let mut first = session.to_vec();
+    first.extend(["-p", "the first task"]);
+    let output = run_rusta(home.path(), workdir.path(), &first).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut repl = session.to_vec();
+    repl.push("--resume");
+    let output = run_repl(home.path(), workdir.path(), &repl, "/new\n/exit\n").await;
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Started a fresh conversation"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let mut resumed = repl.clone();
+    resumed.extend(["-p", "the second task"]);
+    let output = run_rusta(home.path(), workdir.path(), &resumed).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = chat_requests(&server).await;
+    let last = requests.last().unwrap().to_string();
+    assert!(last.contains("the second task"), "{last}");
+    assert!(!last.contains("the first task"), "{last}");
+}
+
 /// The project's `.rusta.toml` is read from `--cwd`, the session's directory,
 /// not from the directory Rusta was started in.
 #[tokio::test]

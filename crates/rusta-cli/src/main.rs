@@ -297,7 +297,7 @@ async fn main() -> anyhow::Result<()> {
     let profile_registry = Arc::new(load_profile_registry(&cli.cwd)?);
     // The template, a `--profile`'s role, the Devscriptor workflow when its
     // server is configured, and the project context.
-    let (system_prompt, subagent_prompt, mcp_guidance, instruction_files) =
+    let (system_prompt, prompt_fingerprint, subagent_prompt, mcp_guidance, instruction_files) =
         match system_prompt::build(&cli, &config, &profile_registry) {
             Ok(built) => {
                 for warning in &built.warnings {
@@ -305,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 (
                     built.text,
+                    built.fingerprint,
                     built.subagent_prompt,
                     built.mcp_guidance,
                     built.instruction_files,
@@ -330,6 +331,9 @@ async fn main() -> anyhow::Result<()> {
     let llm = Arc::new(llm_options.build_llm(provider));
 
     let mut agent = Agent::new_with_budget(cli.cwd.clone(), &system_prompt, llm.context_window());
+    // Before the records are replayed: a resumed conversation whose recorded
+    // prompt was built from the same is sent that prompt as it was.
+    agent.set_system_prompt_fingerprint(Some(prompt_fingerprint));
     agent = agent.with_llm(llm.clone());
     agent.set_pricer(Some(Arc::new(prices)));
     agent = agent.with_profile_registry(profile_registry.clone());

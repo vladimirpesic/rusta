@@ -96,6 +96,11 @@ startup and again on `/reload`. It contains:
 - **Session options:** a `--profile`'s prompt as the session's role, and the
   Devscriptor workflow when its server is configured.
 
+The prompt is recorded with the conversation, with a fingerprint of what it was
+built from, the folder listings left out. A resume whose prompt would have the
+same fingerprint sends the recorded one, byte for byte, so the provider's prompt
+cache still holds the conversation (see [Sessions](usage.md#sessions)).
+
 Instruction files deeper in the tree are not loaded up front. When a tool touches
 a subdirectory that has its own `AGENTS.md`, `CLAUDE.md` or `.rusta/AGENTS.md`,
 and the prompt does not already carry that file, the next request names it in a
@@ -196,6 +201,10 @@ summaries, so it starts from the compacted history, not the full transcript.
 A session is a JSONL records file (`~/.local/share/rusta/records/<id>.jsonl` by
 default) with sidecars beside it: the todo list, goals, active skills, the files
 the agent has read, scheduled prompts, and each sub-agent's profile and model.
+The records are only ever appended to. Besides the messages, a line can mark
+where a new conversation begins (a run without `--resume`, `/new`, `/clear`),
+record how many turns `/undo` took back, or hold the system prompt the
+conversation was sent with. A resume replays the lines after the last mark.
 Large tool results are stored once as blobs and referenced from the records.
 `records/index.json` lists the sessions. A session is written by one process at a
 time, under a lock file beside its records (see [Sessions](usage.md#sessions)).

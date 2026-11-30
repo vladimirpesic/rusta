@@ -392,7 +392,7 @@ pub async fn execute(ctx: &mut CommandContext, cmd: Command) -> Result<String, S
         Command::New => {
             ctx.model_switch.pending = None;
             let mut agent = ctx.agent.lock().await;
-            agent.clear_context();
+            agent.clear_context().await.map_err(|e| e.to_string())?;
             agent.reset_cron();
             Ok("Started a fresh conversation in the current session.".to_string())
         }
@@ -410,25 +410,30 @@ pub async fn execute(ctx: &mut CommandContext, cmd: Command) -> Result<String, S
         }
         Command::Clear => {
             ctx.model_switch.pending = None;
-            ctx.agent.lock().await.clear_context();
+            ctx.agent
+                .lock()
+                .await
+                .clear_context()
+                .await
+                .map_err(|e| e.to_string())?;
             Ok("Context cleared.".to_string())
         }
         Command::Undo(count) => {
             let mut agent = ctx.agent.lock().await;
             match count {
                 None => {
-                    let removed = agent.undo_last_turn();
+                    let removed = agent.undo_last_turn().await.map_err(|e| e.to_string())?;
                     if removed == 0 {
                         Ok("Nothing to undo.".to_string())
                     } else {
                         Ok(format!("Undid last turn (removed {removed} messages)."))
                     }
                 }
-                Some(1) => match agent.undo_turns(1) {
+                Some(1) => match agent.undo_turns(1).await {
                     Ok(removed) => Ok(format!("Undid last turn (removed {removed} messages).")),
                     Err(e) => Err(e.to_string()),
                 },
-                Some(count) => match agent.undo_turns(count) {
+                Some(count) => match agent.undo_turns(count).await {
                     Ok(removed) => Ok(format!("Undid {count} turns (removed {removed} messages).")),
                     Err(e) => Err(e.to_string()),
                 },
@@ -961,6 +966,7 @@ async fn reload_context(ctx: &mut CommandContext) -> Result<String, String> {
             agent.set_skill_registry(ctx.skill_registry.clone());
         }
         agent.set_system_prompt(built.text);
+        agent.set_system_prompt_fingerprint(Some(built.fingerprint));
         agent.set_subagent_prompt(Some(built.subagent_prompt));
         agent.set_tools_reminder(built.mcp_guidance.as_ref().map(|g| g.reminder.clone()));
         agent.set_subagent_mcp_guidance(built.mcp_guidance);

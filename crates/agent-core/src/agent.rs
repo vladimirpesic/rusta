@@ -23,7 +23,7 @@ use crate::{
     goal::{GoalManager, GoalStatus},
     permissions::{ApprovalHook, PermissionEngine, PermissionMode},
     profile::{McpTools, ProfileRegistry},
-    records::Records,
+    records::{RecordEvent, Records},
     skills::{ActiveSkills, SkillRegistry},
     stale_guard::StaleGuard,
     todo::TodoList,
@@ -387,39 +387,56 @@ impl Agent {
         let Some(records) = self.context.records().cloned() else {
             return Ok(());
         };
-        let messages = records.load_view().await?;
+        let events = records.load_view().await?;
         self.context.clear_messages();
-        self.resume(messages);
+        self.resume_events(events);
         Ok(())
     }
 
     /// Load records from disk and replay them into the conversation context.
     pub async fn with_resumed_records(mut self, records: Records) -> Result<Self, AgentError> {
-        let messages = records.load().await?;
+        let events = records.load_events().await?;
         // Attached before the replay: the records' blob directory holds the
         // large tool results the replayed history refers to.
         self.context = self.context.with_records(records.clone());
-        self.resume(messages);
+        self.resume_events(events);
         self.expose_records_to_readers();
         self.attach_sidecars(&records, true);
         Ok(self)
     }
 
     /// Replay a list of messages into the context as if they were part of an
-    /// ongoing conversation.
+    /// ongoing conversation ([`Self::resume_events`]).
+    pub fn resume(&mut self, messages: Vec<Message>) {
+        self.resume_events(messages.into_iter().map(RecordEvent::Message).collect());
+    }
+
+    /// Replay recorded events into the context: the conversation as the
+    /// session last held it ([`ContextMemory::replay_events`]).
     ///
     /// The tools the conversation loaded with `select_tools` are loaded again.
-    /// All of `messages` are consulted, including any a recorded compaction
-    /// folds away: in a live session a loaded tool stays loaded across a
-    /// compaction, so it does across a resume too.
-    pub fn resume(&mut self, messages: Vec<Message>) {
+    /// All of its messages are consulted, including any a recorded compaction
+    /// folds away or an undo takes back: in a live session a loaded tool stays
+    /// loaded across both, so it does across a resume too. A conversation
+    /// begun since (`/new`) loads its own, as it did live.
+    pub fn resume_events(&mut self, events: Vec<RecordEvent>) {
         if let Some(disclosure) = &self.tool_ctx.tool_disclosure {
+            let begins = events
+                .iter()
+                .rposition(|event| matches!(event, RecordEvent::NewConversation));
+            let messages: Vec<Message> = events[begins.map_or(0, |at| at + 1)..]
+                .iter()
+                .filter_map(RecordEvent::message)
+                .cloned()
+                .collect();
             let context = &self.context;
-            disclosure
-                .lock_or_recover()
-                .fold_loaded_from_history(&messages, |text| context.expand_blob_text(text));
+            let mut disclosure = disclosure.lock_or_recover();
+            if begins.is_some() {
+                disclosure.unload_all();
+            }
+            disclosure.fold_loaded_from_history(&messages, |text| context.expand_blob_text(text));
         }
-        self.context.replay_messages(messages);
+        self.context.replay_events(events);
         if let Some(disclosure) = &self.tool_ctx.tool_disclosure {
             disclosure
                 .lock_or_recover()
@@ -817,6 +834,15 @@ impl Agent {
             ));
     }
 
+    /// Say what the system prompt was built from, its folder listings left
+    /// out: a resumed conversation whose recorded prompt was built from the
+    /// same is sent that prompt as it was
+    /// ([`crate::records::RecordedPrompt::fingerprint`]). Set it before the
+    /// records are replayed.
+    pub fn set_system_prompt_fingerprint(&mut self, fingerprint: Option<String>) {
+        self.context.set_prompt_fingerprint(fingerprint);
+    }
+
     /// Replace the system prompt at runtime.
     pub fn set_system_prompt(&mut self, prompt: impl Into<String>) {
         let prompt = prompt.into();
@@ -958,10 +984,21 @@ impl Agent {
         Ok(notice)
     }
 
-    /// Clear all non-system messages from the conversation context.
-    pub fn clear_context(&mut self) {
-        self.context.clear_messages();
+    /// End the conversation and begin a new one in this session (`/new`,
+    /// `/clear`): the history goes, the tools it loaded with `select_tools`
+    /// are unloaded, and the records say so at once, for a resume to continue
+    /// the new conversation.
+    ///
+    /// # Errors
+    /// Another process holds the session.
+    pub async fn clear_context(&mut self) -> Result<(), AgentError> {
+        let _lease = self.hold_session().await?;
+        self.context.start_new_conversation();
+        if let Some(disclosure) = &self.tool_ctx.tool_disclosure {
+            disclosure.lock_or_recover().unload_all();
+        }
         self.forget_context_artifacts();
+        self.context.persist().await
     }
 
     /// The history lost what the turn loop put in it — tool announcements,
@@ -977,25 +1014,37 @@ impl Agent {
     /// Undo the last user/assistant turn.
     ///
     /// Returns the number of messages removed.
-    pub fn undo_last_turn(&mut self) -> usize {
+    ///
+    /// # Errors
+    /// Another process holds the session.
+    pub async fn undo_last_turn(&mut self) -> Result<usize, AgentError> {
+        let _lease = self.hold_session().await?;
         let removed = self.context.undo_last_turn();
         if removed > 0 {
             // Announcements and reminders may have gone with the turn.
             self.forget_context_artifacts();
         }
-        removed
+        // The records say so at once, for a resume to leave the turn out.
+        self.context.persist().await?;
+        Ok(removed)
     }
 
     /// Undo the last `count` user/assistant turns (`/undo <count>`).
     ///
     /// A count that exceeds what can be undone is an
     /// [`UndoError`](crate::context::UndoError) and removes nothing.
-    pub fn undo_turns(&mut self, count: usize) -> Result<usize, crate::context::UndoError> {
-        let removed = self.context.undo_turns(count)?;
+    ///
+    /// # Errors
+    /// Another process holds the session, or the count is too large.
+    pub async fn undo_turns(&mut self, count: usize) -> Result<usize, UndoFailure> {
+        let _lease = self.hold_session().await.map_err(UndoFailure::Session)?;
+        let removed = self.context.undo_turns(count).map_err(UndoFailure::Undo)?;
         if removed > 0 {
             // Announcements and reminders may have gone with the turns.
             self.forget_context_artifacts();
         }
+        // The records say so at once, for a resume to leave the turns out.
+        self.context.persist().await.map_err(UndoFailure::Session)?;
         Ok(removed)
     }
 
@@ -2024,6 +2073,17 @@ impl Agent {
     pub fn reset_cron(&self) {
         self.tool_ctx.cron.clear();
     }
+}
+
+/// Why `/undo` undid nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum UndoFailure {
+    /// The count exceeds what can be undone.
+    #[error(transparent)]
+    Undo(crate::context::UndoError),
+    /// The session could not be written: another process holds it.
+    #[error(transparent)]
+    Session(AgentError),
 }
 
 #[cfg(test)]
@@ -3472,6 +3532,116 @@ mod tests {
         );
     }
 
+    /// The user's messages a resumed agent's conversation holds.
+    fn user_texts(agent: &Agent) -> Vec<String> {
+        agent
+            .context
+            .raw_messages()
+            .iter()
+            .filter(|message| crate::context_compaction::is_real_user_input(message))
+            .map(Message::text_content)
+            .collect()
+    }
+
+    /// A run that does not resume the session begins a new conversation in
+    /// it: a later resume continues that one alone, not every run's turns
+    /// stitched together.
+    #[tokio::test]
+    async fn a_run_that_does_not_resume_begins_a_new_conversation() {
+        let temp = tempfile::tempdir().unwrap();
+        let records = temp.path().join("records.jsonl");
+        for task in ["the first task", "the second task"] {
+            let llm = MockLlm::new(vec![StepResult {
+                message: Message::assistant_text("done"),
+                usage: TokenUsage::empty(),
+                finish_reason: Some(FinishReason::Stop),
+                response_id: None,
+                stop_reason: None,
+            }]);
+            let mut agent =
+                Agent::new(temp.path().to_path_buf(), "sys").with_records(Records::new(&records));
+            agent
+                .prompt(&llm, task, &CancellationToken::new())
+                .await
+                .unwrap();
+        }
+        let resumed = Agent::new(temp.path().to_path_buf(), "sys")
+            .with_resumed_records(Records::new(&records))
+            .await
+            .unwrap();
+        let texts = user_texts(&resumed);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].ends_with("the second task"), "{texts:?}");
+    }
+
+    /// `/new` unloads the tools the conversation loaded, and a resume of the
+    /// new conversation does not load them again.
+    #[tokio::test]
+    async fn a_new_conversation_unloads_its_tools_live_and_on_resume() {
+        let temp = tempfile::tempdir().unwrap();
+        let records = temp.path().join("records.jsonl");
+        let loadable = || {
+            Arc::new(Loadable(Tool::new(
+                "mcp__code__search",
+                "",
+                serde_json::json!({"type": "object"}),
+            )))
+        };
+        let step = |message: Message, finish: FinishReason| StepResult {
+            message,
+            usage: TokenUsage::empty(),
+            finish_reason: Some(finish),
+            response_id: None,
+            stop_reason: None,
+        };
+        let offers_the_tool = |agent: &Agent| {
+            crate::agent_loop::run_turn::offered_tools(
+                &agent.registry,
+                &agent.tool_ctx,
+                agent.tool_ctx.tool_disclosure.as_ref().unwrap(),
+            )
+            .iter()
+            .any(|tool| tool.name == "mcp__code__search")
+        };
+        let llm = MockLlm::new(vec![
+            step(
+                Message::assistant_tool_calls(vec![
+                    ToolCall::new("tc-1", "select_tools")
+                        .with_arguments(r#"{"names":["mcp__code__search"]}"#),
+                ]),
+                FinishReason::ToolCalls,
+            ),
+            step(Message::assistant_text("loaded"), FinishReason::Stop),
+            step(Message::assistant_text("fresh"), FinishReason::Stop),
+        ]);
+        let mut agent = Agent::new(temp.path().to_path_buf(), "sys")
+            .with_permission_mode(PermissionMode::BypassPermissions)
+            .with_records(Records::new(&records));
+        agent.register_dynamic_tool(loadable());
+        agent
+            .prompt(&llm, "load the search", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(offers_the_tool(&agent));
+        agent.clear_context().await.unwrap();
+        assert!(!offers_the_tool(&agent), "a new conversation loads its own");
+        agent
+            .prompt(&llm, "start over", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let mut resumed = Agent::new(temp.path().to_path_buf(), "sys")
+            .with_permission_mode(PermissionMode::BypassPermissions)
+            .with_resumed_records(Records::new(&records))
+            .await
+            .unwrap();
+        resumed.register_dynamic_tool(loadable());
+        assert!(!offers_the_tool(&resumed));
+        let texts = user_texts(&resumed);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].ends_with("start over"), "{texts:?}");
+    }
+
     /// A `coder` or `default` sub-agent gets the session's MCP tools — the
     /// deferred ones deferred, with `select_tools` to load them even under a
     /// restricted tool list — and the guidance for them; `explore` and `plan`
@@ -3602,7 +3772,7 @@ mod tests {
         agent.prompt(&llm, "second", &cancel).await.unwrap();
         assert_eq!(count(&agent), 1, "once per conversation");
 
-        agent.clear_context();
+        agent.clear_context().await.unwrap();
         agent.prompt(&llm, "third", &cancel).await.unwrap();
         assert_eq!(count(&agent), 1, "told again once the context lost it");
 
@@ -4545,8 +4715,8 @@ mod tests {
 
     /// `/undo <count>` at the agent: several turns go at once, and a count
     /// past what is undoable is an error that removes nothing.
-    #[test]
-    fn undo_turns_removes_several_turns_and_checks_first() {
+    #[tokio::test]
+    async fn undo_turns_removes_several_turns_and_checks_first() {
         let temp = tempfile::tempdir().unwrap();
         let mut agent = Agent::new(temp.path().to_path_buf(), "sys");
         agent.resume(vec![
@@ -4556,14 +4726,14 @@ mod tests {
             Message::assistant_text("answer two"),
         ]);
 
-        let err = agent.undo_turns(3).unwrap_err();
+        let err = agent.undo_turns(3).await.unwrap_err();
         assert_eq!(
             err.to_string(),
             "Nothing to undo: only 2 of 3 requested turn(s) available"
         );
         assert_eq!(agent.context.undoable_turns(), 2, "the error undid nothing");
 
-        assert_eq!(agent.undo_turns(2).unwrap(), 4);
+        assert_eq!(agent.undo_turns(2).await.unwrap(), 4);
         assert_eq!(agent.context.undoable_turns(), 0);
     }
 
@@ -5950,7 +6120,7 @@ mod tests {
         assert!(err.is_cancellation(), "got {err:?}");
         assert_eq!(reminder_count(&agent), 1);
 
-        let removed = agent.undo_last_turn();
+        let removed = agent.undo_last_turn().await.unwrap();
         assert!(removed > 0, "the interrupted turn is undone");
         assert_eq!(reminder_count(&agent), 0, "the reminder went with it");
         assert!(

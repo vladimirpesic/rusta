@@ -164,6 +164,9 @@ The REPL and the TUI take these commands:
 | `/new` | Start a fresh conversation in the session, without its scheduled prompts |
 | `/clear` | Clear the conversation context; scheduled prompts stay |
 | `/undo [<count>]` | Remove the last user/assistant turn, or that many turns. The count must be a positive integer; a count past what can be undone is refused, not clamped |
+
+What `/new`, `/clear` and `/undo` do is recorded at once, so a resume brings
+back neither the old conversation nor the turns undone.
 | `/compact [<instruction>]` | Summarize the conversation now; the instruction is a focus hint for the summary |
 | `/model [<id>]` | Switch model, or list the provider's models and mark the one in use. For Kimi and DeepSeek the list is the live one |
 | `/provider <name>` | Switch provider |
@@ -198,12 +201,19 @@ tool list's order and so the prompt cache.
 
 Every conversation is a session, recorded as JSONL in
 `~/.local/share/rusta/records/<id>.jsonl` (the session is `default` unless
-`--session` names one). `--session <ID> --resume` continues a saved session where
-it stopped: its conversation, the tools it loaded with `select_tools`, its todo
-list, goals and skills, and the files it has read, which it may overwrite
-without reading them again unless they changed since. `--cwd <DIR>` (default:
-the current directory) is the session's working directory: its tools run there,
-and the project's config and instruction files are read from there.
+`--session` names one). A run without `--resume` begins a new conversation in the
+session, and `--session <ID> --resume` continues the last one where it stopped:
+its conversation, the tools it loaded with `select_tools`, its todo list, goals
+and skills, and the files it has read, which it may overwrite without reading
+them again unless they changed since. `--cwd <DIR>` (default: the current
+directory) is the session's working directory: its tools run there, and the
+project's config and instruction files are read from there.
+
+**The system prompt** is recorded with the conversation. A resume sends it
+again, as it was, when what it is built from is unchanged — all of it but the
+folder listings, which change with every file written. The provider's prompt
+cache then still holds the conversation. When something it is built from changed, the new prompt is sent
+and recorded, as it is when `/reload` finds a change mid-session.
 
 **One process at a time.** Two Rusta processes on one session — two terminals on
 the `default` session, a REPL and a `-p` run on the same `--session` — would

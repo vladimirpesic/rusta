@@ -93,6 +93,12 @@ impl ToolDisclosureState {
         self.delivered.remove(name);
     }
 
+    /// Unload every tool: a new conversation loads what it needs itself.
+    pub fn unload_all(&mut self) {
+        self.loaded.clear();
+        self.delivered.clear();
+    }
+
     /// The loaded tools whose definitions have not been put in the context
     /// yet, now counted as delivered. For a model that takes tools on a
     /// system message rather than in the top-level list.

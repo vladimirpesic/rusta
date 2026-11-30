@@ -173,6 +173,9 @@ fn subagent_role(role: &str) -> String {
 pub struct SubagentPrompt {
     head: String,
     tail: String,
+    /// What the prompt was built from, its folder listings left out
+    /// ([`prompt_fingerprint`]).
+    fingerprint: Option<String>,
 }
 
 impl SubagentPrompt {
@@ -182,7 +185,15 @@ impl SubagentPrompt {
         Self {
             head: head.into(),
             tail: tail.into(),
+            fingerprint: None,
         }
+    }
+
+    /// The prompt, with the fingerprint of what it was built from.
+    #[must_use]
+    pub fn with_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.fingerprint = Some(fingerprint.into());
+        self
     }
 
     /// The system prompt of a sub-agent whose profile's role is `role`: the
@@ -191,6 +202,34 @@ impl SubagentPrompt {
     pub fn render(&self, role: &str) -> String {
         format!("{}\n{}\n{}", self.head, subagent_role(role), self.tail)
     }
+
+    /// The fingerprint of the prompt [`Self::render`] makes for `role`, with
+    /// `extra` text appended to it; `None` without the template's own.
+    #[must_use]
+    pub fn fingerprint(&self, role: &str, extra: Option<&str>) -> Option<String> {
+        let base = self.fingerprint.as_deref()?;
+        Some(prompt_fingerprint(&[base, role, extra.unwrap_or_default()]))
+    }
+}
+
+/// A fingerprint of what a system prompt was built from: the SHA-256 of
+/// `parts`, each length-prefixed so that no two lists of parts collide, in
+/// hex. A session gives its prompt rendered without the folder listings,
+/// which change with every file written, so that two prompts that differ in
+/// those alone have the same fingerprint.
+#[must_use]
+pub fn prompt_fingerprint(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
