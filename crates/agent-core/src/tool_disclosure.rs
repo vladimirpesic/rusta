@@ -301,6 +301,13 @@ impl ToolDisclosureState {
         &self.loaded
     }
 
+    /// Whether the model has been shown `name`'s definition: a loadable tool
+    /// once `select_tools` loaded it, and no tool the last capped tool table
+    /// left out.
+    pub fn shows_definition(&self, name: &str, loadable: bool) -> bool {
+        (!loadable || self.loaded.contains(name)) && !self.capped.iter().any(|left| left == name)
+    }
+
     /// Forget which tools were announced and which definitions were
     /// delivered, so the next step announces every loadable tool and delivers
     /// the loaded ones' definitions again. Called when the history lost them
@@ -747,6 +754,22 @@ mod tests {
         assert!(state.loaded().contains("a"));
         state.unload("a");
         assert!(!state.loaded().contains("a"));
+    }
+
+    /// The model has a tool's definition when the tool is in the table: a
+    /// static tool always, a loadable one once loaded, and neither when the
+    /// table's cap left it out.
+    #[test]
+    fn a_definition_is_shown_by_the_tool_table() {
+        let mut state = ToolDisclosureState::new();
+        assert!(state.shows_definition("bash", false));
+        assert!(!state.shows_definition("find_dead_code", true));
+        state.load(["find_dead_code"]);
+        assert!(state.shows_definition("find_dead_code", true));
+        state.note_capped(&["find_dead_code".to_string(), "cron_delete".to_string()]);
+        assert!(!state.shows_definition("find_dead_code", true));
+        assert!(!state.shows_definition("cron_delete", false));
+        assert!(state.shows_definition("bash", false));
     }
 
     #[test]

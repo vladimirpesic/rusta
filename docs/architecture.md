@@ -52,7 +52,9 @@ A prompt starts a turn, and a turn is a loop of model steps:
 3. **The step is recorded** — text, reasoning and tool calls together — and
    written to disk before the next request, so a process killed mid-turn keeps
    the steps it took, and Preserved Thinking has the reasoning to replay.
-4. **The tool calls run.** Each is validated against its schema, passed through
+4. **The tool calls run.** Each is validated against its schema — arguments
+   that do not fit are answered with every mismatch at once, and, for a tool
+   the model called without loading it, with its parameters — passed through
    the user's hooks and the permission engine, and scheduled: calls whose
    resource accesses do not conflict (two reads of one file, or edits of
    different files) run concurrently, and results keep the order of the calls.

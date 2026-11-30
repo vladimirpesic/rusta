@@ -8,12 +8,6 @@ pub enum AgentError {
     #[error("Unknown tool: {0}")]
     UnknownTool(String),
 
-    #[error("Invalid arguments: {0}")]
-    InvalidArguments(String),
-
-    #[error("Invalid tool schema: {0}")]
-    InvalidSchema(String),
-
     #[error("Permission denied for tool: {0}")]
     PermissionDenied(String),
 
@@ -68,8 +62,6 @@ impl AgentError {
         match self {
             Self::Llm(e) => e.is_fatal(),
             Self::UnknownTool(_)
-            | Self::InvalidArguments(_)
-            | Self::InvalidSchema(_)
             | Self::PermissionDenied(_)
             | Self::Config(_)
             | Self::HookBlocked(_)
@@ -89,8 +81,6 @@ impl AgentError {
             Self::Llm(LlmError::Cancelled) => "cancelled",
             Self::Llm(_) => "llm_error",
             Self::UnknownTool(_) => "unknown_tool",
-            Self::InvalidArguments(_) => "invalid_arguments",
-            Self::InvalidSchema(_) => "invalid_schema",
             Self::PermissionDenied(_) => "permission_denied",
             Self::ToolExecution(_) => "tool_execution",
             Self::Interrupted => "interrupted",

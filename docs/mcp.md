@@ -82,6 +82,10 @@ cache's prefix and every request, small.
   `<tools_added>` / `<tools_removed>` messages; when nothing is loadable, that is
   said once. A name that keeps failing selection, and a run of calls that load
   nothing, draw a warning to stop guessing.
+- **A tool called before it is loaded** still runs when its arguments fit. A
+  model that calls one has not seen its parameters, so when they do not fit, the
+  answer gives the tool's parameter schema beside the mismatches, and the next
+  call can fit it.
 
 ## Approvals
 

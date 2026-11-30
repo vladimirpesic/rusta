@@ -170,9 +170,14 @@ pub async fn run_tool_call_batch(
 
         let tool = prepared.tool.expect("missing tool handled above");
 
-        if let Err(err) = validate_arguments(tool.tool_definition(), &args) {
-            let reason = format!("Invalid arguments for {name}: {err}");
-            let result = ExecutableToolResult::error(&reason);
+        let problems = argument_problems(tool.tool_definition(), &args);
+        if !problems.is_empty() {
+            let unseen = !definition_shown(ctx, &name, prepared.loadable);
+            let result = ExecutableToolResult::error(argument_error(
+                tool.tool_definition(),
+                &problems,
+                unseen,
+            ));
             fire_tool_lifecycle_hook(ctx, &name, &args, &result);
             if let Some(sender) = &tool_event_sender {
                 sender(ToolEvent::Call {
@@ -549,6 +554,9 @@ struct PreparedToolCall {
     args: Value,
     accesses: ToolAccesses,
     missing_reason: Option<String>,
+    /// The tool is loadable: its definition reaches the model only once
+    /// `select_tools` loads it.
+    loadable: bool,
 }
 
 fn prepare_tool_call(tc: ToolCall, registry: &ToolRegistry) -> PreparedToolCall {
@@ -559,6 +567,7 @@ fn prepare_tool_call(tc: ToolCall, registry: &ToolRegistry) -> PreparedToolCall 
             tool: None,
             args: Value::Object(serde_json::Map::new()),
             accesses: ToolAccesses::default(),
+            loadable: false,
             missing_reason: Some(
                 "The tool call had no tool name, so it could not be run. Call the tool again \
                  by name."
@@ -579,6 +588,7 @@ fn prepare_tool_call(tc: ToolCall, registry: &ToolRegistry) -> PreparedToolCall 
                 tool: None,
                 args: Value::Object(serde_json::Map::new()),
                 accesses: ToolAccesses::default(),
+                loadable: false,
                 missing_reason: Some(format!(
                     "The arguments for {} were not valid JSON ({e}), so the call was not run. \
                      They may have been cut off; call the tool again with complete arguments.",
@@ -594,12 +604,14 @@ fn prepare_tool_call(tc: ToolCall, registry: &ToolRegistry) -> PreparedToolCall 
             tool: None,
             args,
             accesses: ToolAccesses::default(),
+            loadable: false,
             missing_reason: Some(format!(r#"Tool "{}" not found"#, tc.name)),
         };
     };
 
     let args = tool.normalize_arguments(args);
     let accesses = tool.accesses(&args);
+    let loadable = registry.is_dynamic(&tc.name);
     PreparedToolCall {
         id: tc.id,
         name: tc.name,
@@ -607,6 +619,7 @@ fn prepare_tool_call(tc: ToolCall, registry: &ToolRegistry) -> PreparedToolCall 
         args,
         accesses,
         missing_reason: None,
+        loadable,
     }
 }
 
@@ -617,13 +630,74 @@ fn parse_arguments(tc: &ToolCall) -> Result<Value, serde_json::Error> {
     }
 }
 
-fn validate_arguments(tool: &lm_bridge::tool::Tool, args: &Value) -> Result<(), AgentError> {
-    let validator = jsonschema::Validator::new(&tool.parameters)
-        .map_err(|e| AgentError::InvalidSchema(e.to_string()))?;
-    if let Err(e) = validator.validate(args) {
-        return Err(AgentError::InvalidArguments(e.to_string()));
+/// The most mismatches an argument error lists ([`argument_error`]).
+const MAX_LISTED_PROBLEMS: usize = 10;
+
+/// The longest parameter schema an argument error repeats for a model that
+/// has not been shown it ([`argument_error`]).
+const MAX_REPEATED_SCHEMA_BYTES: usize = 8 * 1024;
+
+/// Every way `args` does not fit `tool`'s parameter schema, each with where
+/// in the arguments it is; empty when they fit.
+fn argument_problems(tool: &lm_bridge::tool::Tool, args: &Value) -> Vec<String> {
+    let validator = match jsonschema::Validator::new(&tool.parameters) {
+        Ok(validator) => validator,
+        Err(e) => return vec![format!("the tool's parameter schema is invalid ({e})")],
+    };
+    validator
+        .iter_errors(args)
+        .map(|e| match e.instance_path().as_str() {
+            "" => e.to_string(),
+            at => format!("at {at}: {e}"),
+        })
+        .collect()
+}
+
+/// Whether the model has been shown `name`'s definition. Without a
+/// disclosure state, no loadable tool has been loaded.
+fn definition_shown(ctx: &ExecutableToolContext, name: &str, loadable: bool) -> bool {
+    ctx.tool_disclosure
+        .as_ref()
+        .map_or(!loadable, |disclosure| {
+            disclosure
+                .lock_or_recover()
+                .shows_definition(name, loadable)
+        })
+}
+
+/// What a call whose arguments do not fit `tool`'s schema is answered with:
+/// every mismatch at once, so one more call can fix them all. A model that
+/// has not been shown the tool's definition — a loadable tool it called
+/// without loading it, or one the tool table's cap left out — guesses its
+/// parameters, so `unseen` adds them.
+fn argument_error(tool: &lm_bridge::tool::Tool, problems: &[String], unseen: bool) -> String {
+    let name = &tool.name;
+    let mut text = format!("Invalid arguments for {name}:");
+    for problem in problems.iter().take(MAX_LISTED_PROBLEMS) {
+        text.push_str("\n- ");
+        text.push_str(problem);
     }
-    Ok(())
+    if problems.len() > MAX_LISTED_PROBLEMS {
+        text.push_str(&format!(
+            "\n- and {} more",
+            problems.len() - MAX_LISTED_PROBLEMS
+        ));
+    }
+    if unseen {
+        let schema = serde_json::to_string(&tool.parameters).unwrap_or_default();
+        if schema.len() <= MAX_REPEATED_SCHEMA_BYTES {
+            text.push_str(&format!(
+                "\n{name} is not in your tool list, so its parameters were not shown to you. \
+                 They are:\n{schema}"
+            ));
+        } else {
+            text.push_str(&format!(
+                "\n{name} is not in your tool list, so its parameters were not shown to you. \
+                 Load it with select_tools to see them."
+            ));
+        }
+    }
+    text
 }
 
 #[cfg(test)]
@@ -631,6 +705,7 @@ mod tests {
     use super::*;
     use crate::agent_loop::types::ToolEvent;
     use crate::permissions::PermissionMode;
+    use crate::tool_disclosure::ToolDisclosureState;
     use crate::tools::ToolRegistry;
     use crate::tools::builtin::BashTool;
     use lm_bridge::message::ToolCall;
@@ -828,6 +903,167 @@ mod tests {
         assert_eq!(
             *ran_with.lock().unwrap(),
             [json!({"entity_name": "Ledger"})]
+        );
+    }
+
+    /// A tool that keeps a note: a title and content are required, nothing
+    /// else is allowed, and related entities are objects.
+    struct NoteTool(lm_bridge::tool::Tool);
+
+    impl NoteTool {
+        fn new() -> Self {
+            Self(lm_bridge::tool::Tool::new(
+                "add_note",
+                "Keep a note",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "content": {"type": "string"},
+                        "related": {
+                            "type": "array",
+                            "items": {"type": "object", "properties": {"name": {"type": "string"}}}
+                        }
+                    },
+                    "required": ["title", "content"],
+                    "additionalProperties": false
+                }),
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ExecutableTool for NoteTool {
+        fn tool_definition(&self) -> &lm_bridge::tool::Tool {
+            &self.0
+        }
+
+        fn accesses(&self, _input: &Value) -> ToolAccesses {
+            ToolAccesses::default()
+        }
+
+        fn approval_rule(&self, _input: &Value) -> &str {
+            "add_note"
+        }
+
+        async fn execute(
+            &self,
+            _input: Value,
+            _ctx: &ExecutableToolContext,
+            _tool_call_id: &str,
+        ) -> ExecutableToolResult {
+            ExecutableToolResult::text("noted")
+        }
+    }
+
+    /// What a call to `add_note` with guessed arguments is answered with.
+    async fn answer_to_guessed_note(registry: ToolRegistry, ctx: &ExecutableToolContext) -> String {
+        let permissions =
+            crate::permissions::PermissionEngine::new(PermissionMode::BypassPermissions);
+        let calls = vec![ToolCall::new("tc-1", "add_note").with_arguments(
+            r#"{"note": "Window indices start at 1", "related": ["ZSTD_window_init"]}"#,
+        )];
+        let outcome = run_tool_call_batch(
+            calls,
+            Arc::new(Mutex::new(registry)),
+            ctx,
+            &permissions,
+            &CancellationToken::new(),
+            None,
+            &mut ToolCallDeduplicator::new(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.failed.contains("tc-1"), "{:?}", outcome.messages);
+        outcome.messages[0].text_content()
+    }
+
+    /// Arguments that do not fit are answered with every mismatch at once,
+    /// each where it is, so one more call can fix them all: a validator that
+    /// stopped at the first had the model guess one property per call.
+    #[tokio::test]
+    async fn arguments_that_do_not_fit_are_answered_with_every_mismatch() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NoteTool::new()));
+        let answer = answer_to_guessed_note(registry, &test_ctx()).await;
+
+        assert!(
+            answer.starts_with("Invalid arguments for add_note:\n"),
+            "{answer}"
+        );
+        assert!(!answer.contains("Invalid arguments: "), "{answer}");
+        for problem in [
+            r#""title" is a required property"#,
+            r#""content" is a required property"#,
+            "'note' was unexpected",
+            r#"at /related/0: "ZSTD_window_init" is not of type "object""#,
+        ] {
+            assert!(answer.contains(problem), "{problem} missing from {answer}");
+        }
+        // A tool in the tool table: its parameters are not repeated.
+        assert!(!answer.contains("not in your tool list"), "{answer}");
+    }
+
+    /// A loadable tool called before `select_tools` loaded it has had its
+    /// parameters guessed, so arguments that do not fit are answered with
+    /// its parameter schema; once it is loaded, with the mismatches alone.
+    #[tokio::test]
+    async fn a_tool_called_before_it_is_loaded_is_answered_with_its_parameters() {
+        let disclosure = Arc::new(Mutex::new(ToolDisclosureState::new()));
+        let mut ctx = test_ctx();
+        ctx.tool_disclosure = Some(disclosure.clone());
+        let loadable = || {
+            let mut registry = ToolRegistry::new();
+            registry.register_dynamic(Arc::new(NoteTool::new()));
+            registry
+        };
+
+        let answer = answer_to_guessed_note(loadable(), &ctx).await;
+        let schema = serde_json::to_string(&NoteTool::new().0.parameters).unwrap();
+        assert!(
+            answer.contains(&format!(
+                "add_note is not in your tool list, so its parameters were not shown to you. \
+                 They are:\n{schema}"
+            )),
+            "{answer}"
+        );
+        assert!(
+            answer.contains(r#""title" is a required property"#),
+            "{answer}"
+        );
+
+        disclosure.lock().unwrap().load(["add_note"]);
+        let answer = answer_to_guessed_note(loadable(), &ctx).await;
+        assert!(!answer.contains("not in your tool list"), "{answer}");
+        assert!(
+            answer.contains(r#""title" is a required property"#),
+            "{answer}"
+        );
+    }
+
+    /// The list of mismatches stops at ten, and a schema too long to repeat
+    /// is pointed to instead.
+    #[test]
+    fn an_argument_error_stays_bounded() {
+        let problems: Vec<String> = (1..=13).map(|i| format!("problem {i}")).collect();
+        let small = NoteTool::new().0;
+        let answer = argument_error(&small, &problems, false);
+        assert!(answer.contains("\n- problem 10\n- and 3 more"), "{answer}");
+        assert!(!answer.contains("problem 11"), "{answer}");
+
+        let properties: serde_json::Map<String, Value> = (0..400)
+            .map(|i| (format!("property_{i}"), json!({"type": "string"})))
+            .collect();
+        let large = lm_bridge::tool::Tool::new(
+            "large",
+            "A tool with many parameters",
+            json!({"type": "object", "properties": properties}),
+        );
+        let answer = argument_error(&large, &problems[..1], true);
+        assert!(answer.len() < MAX_REPEATED_SCHEMA_BYTES, "{}", answer.len());
+        assert!(
+            answer.ends_with("Load it with select_tools to see them."),
+            "{answer}"
         );
     }
 

@@ -338,7 +338,7 @@ mcp__devscriptor__get_hover — Get hover info (type signature/docs) for a symbo
 </tools_added>
 ```
 
-and calls `select_tools({"names": [...]})` before invoking them. Two rules make
+and calls `select_tools({"names": [...]})` before invoking them. Three rules make
 this reliable:
 
 - **Always include the description.** A bare list of 76 names forces the model to
@@ -346,6 +346,11 @@ this reliable:
   invented names come from. Its lead, up to the end of the first sentence or
   clause, is enough to pick a tool by; the rest comes with the loaded definition.
 - **Group by server** (`## devscriptor`) so large servers stay navigable.
+- **Answer a call made before loading with the parameters.** Models do call a
+  tool they have only seen announced, and guess its arguments: `add_context_note`
+  with a `note` and plain strings for `related_entities`. Rejecting the first
+  mismatch alone costs a call per guess; list every mismatch, and give the tool's
+  parameter schema with them, so the next call fits.
 
 **B. Disclosure alone.** If your client can only load every tool on demand (a
 tool search), tell the model which tools to load first. The `instructions` of
