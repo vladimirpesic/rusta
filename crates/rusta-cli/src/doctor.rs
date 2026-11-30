@@ -368,21 +368,6 @@ async fn check_deepseek(cli: &Cli) -> Vec<Check> {
     std::iter::once(host).chain(balance).collect()
 }
 
-/// DeepSeek's `GET /user/balance`: whether the account can make requests,
-/// and what is left in each currency.
-#[derive(serde::Deserialize)]
-struct DeepseekBalance {
-    is_available: bool,
-    #[serde(default)]
-    balance_infos: Vec<DeepseekBalanceInfo>,
-}
-
-#[derive(serde::Deserialize)]
-struct DeepseekBalanceInfo {
-    currency: String,
-    total_balance: String,
-}
-
 /// Ask for the account's balance, and word it for the report: what is left
 /// per currency, and an error when DeepSeek says the account cannot make
 /// requests, before the first one runs into a 402.
@@ -391,29 +376,18 @@ async fn deepseek_balance_check(
     api_key: &str,
     headers: &reqwest::header::HeaderMap,
 ) -> Check {
-    use crate::probe::{ProbeAnswer, probe};
-
     let check = |status, message| Check {
         name: "deepseek balance",
         status,
         message,
     };
-    let unread = |why: String| check(Status::Warn, format!("could not read the balance: {why}"));
-    let body = match probe(base_url, "user/balance", api_key, headers).await {
-        Ok(ProbeAnswer::Accepted(body)) => body,
-        Ok(ProbeAnswer::Rejected) => return unread("the API key was refused".to_string()),
-        Ok(ProbeAnswer::Other(status)) => return unread(format!("HTTP {status}")),
-        Err(e) => return unread(e),
+    let balance = match crate::plan_usage::deepseek_balance(base_url, api_key, headers).await {
+        Ok(balance) => balance,
+        Err(why) => {
+            return check(Status::Warn, format!("could not read the balance: {why}"));
+        }
     };
-    let Ok(balance) = serde_json::from_str::<DeepseekBalance>(&body) else {
-        return unread("the response is not the documented balance".to_string());
-    };
-    let amounts = balance
-        .balance_infos
-        .iter()
-        .map(|info| format!("{} {}", info.total_balance, info.currency))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let amounts = balance.amounts().join(", ");
     let amounts = if amounts.is_empty() {
         "no balance listed".to_string()
     } else {

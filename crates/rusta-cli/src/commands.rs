@@ -454,7 +454,12 @@ pub async fn execute(ctx: &mut CommandContext, cmd: Command) -> Result<String, S
         }
         Command::Usage => {
             let summary = ctx.agent.lock().await.usage_summary();
-            Ok(crate::usage_view::render(&summary))
+            let mut report = crate::usage_view::render(&summary);
+            if let Some(account) = account_usage(ctx).await {
+                report.push_str("\n\n");
+                report.push_str(&crate::plan_usage::render(&account));
+            }
+            Ok(report)
         }
         Command::Plan => {
             let enabled = ctx.agent.lock().await.toggle_plan_mode();
@@ -666,6 +671,23 @@ async fn switch_model(ctx: &mut CommandContext, model: String) -> Result<String,
             Ok(reply)
         }
     }
+}
+
+/// What the account behind the session's key has left, read live from its
+/// endpoint ([`crate::plan_usage`]); `None` where the endpoint has nothing to
+/// read.
+async fn account_usage(ctx: &CommandContext) -> Option<crate::plan_usage::Account> {
+    let provider = crate::provider_defaults::resolve_provider(ctx.cli.provider.as_deref());
+    let base_url = crate::provider_setup::resolve_base_url(
+        &ctx.cli,
+        &provider,
+        ctx.cli.billing.unwrap_or_default(),
+        ctx.cli.region.unwrap_or_default(),
+    );
+    let source = crate::plan_usage::Source::of(&provider, &base_url)?;
+    let key = crate::provider_setup::resolve_api_key(&ctx.cli, &provider)?;
+    let headers = crate::provider_setup::custom_headers(&ctx.cli, &provider).unwrap_or_default();
+    Some(crate::plan_usage::read(source, &base_url, &key, &headers).await)
 }
 
 /// Kimi's rule for switching the session from `from` to `to`, and whether

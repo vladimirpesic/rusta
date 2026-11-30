@@ -36,6 +36,7 @@ mod interactive;
 mod kimi;
 mod native_web;
 mod onboarding;
+mod plan_usage;
 mod pricing;
 mod probe;
 mod project_context;

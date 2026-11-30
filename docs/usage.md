@@ -175,7 +175,7 @@ back neither the old conversation nor the turns undone.
 | `/plan` | Turn plan mode on or off (see [Plan mode](permissions.md#plan-mode)) |
 | `/swarm [on \| off \| <task>]` | Toggle swarm mode, or run one task in it (see [Agent swarm](agents.md#agent-swarm)) |
 | `/tools` | List the tools the model is offered |
-| `/usage` | Show what the session's model requests used so far, its sub-agents' included: input tokens and how many the prompt cache served and took, output tokens, and the cost where the prices are known (see [Usage and cost](#usage-and-cost)) |
+| `/usage` | Show what the session's model requests used so far, its sub-agents' included: input tokens and how many the prompt cache served and took, output tokens, and the cost where the prices are known; then what the account has left (see [Usage and cost](#usage-and-cost)) |
 | `/context` | Show what the next request holds, part by part, in estimated tokens (scaled to how the model counted the requests it was sent, once it has replied) and as a share of the context window: the system prompt; the tools by source (built-in, each MCP server); your messages, Rusta's notes, replies, thinking and tool calls; each tool's results; media. It says where compaction starts, and which tools the model's cap leaves out |
 | `/mcp` | List the MCP servers and their state |
 | `/reload` | Read profiles, skills and instruction files again and rebuild the system prompt |
@@ -283,6 +283,21 @@ REPL, the TUI and on stderr in headless mode, `cache_missing` with
 judge are passed over: small ones (under 16,384 tokens), the first after a pause
 of five minutes or more, and one smaller than the one before, as after a
 compaction.
+
+**What the account has left.** `/usage` then reads the account behind the
+session's key, which costs no tokens:
+
+- **Kimi Coding Plan:** how much of its 5-hour and weekly windows is used, and
+  when each starts over.
+- **GLM Coding Plan:** how much of each window the plan reports is used — its
+  tokens over five hours and the week, and its MCP calls, with their counts — and
+  when each starts over. A key that has no plan of its own is read as a team
+  seat, from the account's team project.
+- **DeepSeek and Kimi's pay-per-token platform:** the balance, and a warning when
+  the account cannot make requests until it is topped up.
+
+Other endpoints have nothing to read. A read that fails, or takes longer than 15
+seconds, is reported as such.
 
 ## Subcommands
 
