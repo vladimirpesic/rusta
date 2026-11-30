@@ -63,7 +63,10 @@ impl DeepseekChatProvider {
         let inner = OpenAiCompatProvider::new("deepseek", model, base_url, api_key, timeouts)?
             // DeepSeek's schema declares no `reasoning_details`; a stored array
             // from a gateway session must not reach it.
-            .with_reasoning_details_echo(false);
+            .with_reasoning_details_echo(false)
+            // Every earlier step's reasoning goes back, empty where there was
+            // none: DeepSeek refuses a request with tools that lacks one.
+            .with_reasoning_on_every_assistant(true);
         Ok(Self {
             inner,
             info,
@@ -694,6 +697,61 @@ mod tests {
         assert_eq!(body["thinking"], json!({"type": "enabled"}));
         assert_eq!(body["reasoning_effort"], json!("max"));
         assert!(body.get("temperature").is_none(), "{body}");
+    }
+
+    /// Every earlier assistant step carries `reasoning_content` on the wire,
+    /// an empty one where the step reasoned nothing: DeepSeek refuses a
+    /// request with tools that lacks it ("must be passed back").
+    #[tokio::test]
+    async fn every_earlier_step_sends_its_reasoning_back() {
+        use crate::message::{ContentPart, ToolCall};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_response()))
+            .mount(&server)
+            .await;
+        let provider = provider_at(&server).await;
+        let mut thought = Message::assistant_tool_calls(vec![ToolCall::new("tc-1", "bash")]);
+        thought.content.insert(
+            0,
+            ContentPart::Think {
+                think: "check the file".to_string(),
+            },
+        );
+        let history = vec![
+            Message::user("look"),
+            thought,
+            Message::tool_result("tc-1", "ok"),
+            Message::assistant_tool_calls(vec![ToolCall::new("tc-2", "bash")]),
+            Message::tool_result("tc-2", "ok"),
+        ];
+        let tool = Tool::new("bash", "run", json!({"type": "object"}));
+        let _ = provider
+            .generate(
+                None,
+                std::slice::from_ref(&tool),
+                &history,
+                GenerateOptions {
+                    stream: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let reasoning: Vec<&Value> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .map(|m| &m["reasoning_content"])
+            .collect();
+        assert_eq!(reasoning, [&json!("check the file"), &json!("")]);
     }
 
     /// Images follow the model's vision flag on the wire: `deepseek-flash`

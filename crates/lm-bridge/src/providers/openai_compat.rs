@@ -115,6 +115,9 @@ pub struct OpenAiCompatProvider {
     /// the gateways that send the array ask for it back — and switched off by
     /// the Kimi and GLM providers, whose strict schemas reject the field.
     echo_reasoning_details: bool,
+    /// Whether every assistant message carries `reasoning_content`, empty
+    /// where the step reasoned nothing ([`Self::with_reasoning_on_every_assistant`]).
+    reasoning_on_every_assistant: bool,
     /// Which media this model takes, when the wrapping provider knows (Kimi,
     /// GLM). Otherwise derived from [`supports_vision`](Self::supports_vision).
     media_policy: Option<MediaPolicy>,
@@ -158,6 +161,7 @@ impl OpenAiCompatProvider {
             reasoning: Arc::new(ReasoningDialect::detecting()),
             vision: None,
             echo_reasoning_details: true,
+            reasoning_on_every_assistant: false,
             media_policy: None,
             inline_video: false,
             message_tools: false,
@@ -236,6 +240,17 @@ impl OpenAiCompatProvider {
     #[must_use]
     pub fn with_reasoning_details_echo(mut self, echo: bool) -> Self {
         self.echo_reasoning_details = echo;
+        self
+    }
+
+    /// Send `reasoning_content` with every assistant message, empty where the
+    /// step reasoned nothing. DeepSeek requires the reasoning of every earlier
+    /// step back on a request that carries tools, and refuses one that lacks
+    /// it with a 400 — also for a step whose reasoning was empty, which is
+    /// not stored.
+    #[must_use]
+    pub fn with_reasoning_on_every_assistant(mut self, every: bool) -> Self {
+        self.reasoning_on_every_assistant = every;
         self
     }
 
@@ -327,15 +342,21 @@ impl OpenAiCompatProvider {
         options: &GenerateOptions,
         extra_body: Value,
     ) -> Value {
+        let mut messages = messages_to_openai(
+            system_prompt,
+            history,
+            self.reasoning.get(),
+            self.supports_vision(),
+            self.echo_reasoning_details,
+        );
+        if self.reasoning_on_every_assistant {
+            for message in messages.iter_mut().filter(|m| m.role == "assistant") {
+                message.reasoning_content.get_or_insert_with(String::new);
+            }
+        }
         let mut body = json!({
             "model": self.model,
-            "messages": messages_to_openai(
-                system_prompt,
-                history,
-                self.reasoning.get(),
-                self.supports_vision(),
-                self.echo_reasoning_details,
-            ),
+            "messages": messages,
             "stream": options.stream,
         });
 

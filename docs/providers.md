@@ -461,8 +461,9 @@ differently, and Rusta translates:
   agents: the model works on from its own reasoning, and the prompt cache serves
   more of each request. Without it, the standard API endpoint would clear the
   reasoning of earlier turns for the models before GLM-5.4.
-- **DeepSeek** needs prior `reasoning_content` echoed back on every request that
-  carries tools, so it is always replayed there.
+- **DeepSeek** requires every earlier assistant message in a request to carry
+  its `reasoning_content`, so it is always replayed there, as an empty string for
+  a step that had none.
 
 Precedence is `--thinking-keep` > `RUSTA_THINKING_KEEP` > `thinking_keep` in
 the config file > the model's own default.
