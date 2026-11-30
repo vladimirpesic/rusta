@@ -88,6 +88,10 @@ fn an_approval_is_answered_while_its_turn_waits() {
 
     mark(&marks, "approval_prompt");
     mark(&marks, "final_answer");
+    assert!(
+        dir.path().join("work/approved-run").exists(),
+        "the approved command ran"
+    );
     assert_eq!(
         mock.requests().len(),
         2,

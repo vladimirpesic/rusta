@@ -9,9 +9,10 @@ message's role and text. Every response is a stream of `STREAM-<n>-<i> `
 chunks, `<delay>` seconds apart, so a screen can tell the requests apart:
 
 - `text`: five chunks, then `MOCK-DONE-<n>`.
-- `tool`: five chunks, then a `bash` call (which needs approval in the
-  default permission mode); the request carrying its result answers
-  `MOCK-DONE-<n>` at once.
+- `tool`: five chunks, then a `bash` call that writes a file,
+  `touch approved-run`, so it needs approval in the default permission mode
+  (a command that only reads runs without asking); the request carrying its
+  result answers `MOCK-DONE-<n>` at once.
 
 `POST /tools` is the Kimi Coding Plan's title service, which titles the
 session after its first turn: it answers `Mock session`, and is neither
@@ -106,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
                 "index": 0,
                 "id": f"call_mock_{n}",
                 "type": "function",
-                "function": {"name": "bash", "arguments": json.dumps({"command": "echo approved-run"})},
+                "function": {"name": "bash", "arguments": json.dumps({"command": "touch approved-run"})},
             }
             self.send_sse(stream + [chunk({"tool_calls": [call]}), chunk({}, "tool_calls")], DELAY)
         else:
