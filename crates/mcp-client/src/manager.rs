@@ -236,8 +236,14 @@ pub struct ServerHandle {
     status: Mutex<McpStatus>,
     client: Mutex<Option<Arc<McpClient>>>,
     tools: Mutex<Vec<Tool>>,
+    /// Each known tool's annotations, by its qualified name: a change to them,
+    /// as to its definition, has the tool registered again.
+    tool_annotations: Mutex<HashMap<String, Option<ToolAnnotations>>>,
     /// Original tool name -> input schema property names, used for argument remapping.
     tool_properties: Mutex<HashMap<String, Vec<String>>>,
+    /// Notified when the server says its tools changed
+    /// (`notifications/tools/list_changed`): they are listed again.
+    tools_changed: Arc<tokio::sync::Notify>,
     task_cancel: CancellationToken,
     connection_cancel: Mutex<CancellationToken>,
     event_tx: Option<mpsc::UnboundedSender<McpEvent>>,
@@ -320,7 +326,9 @@ impl ServerHandle {
             status: Mutex::new(initial_status),
             client: Mutex::new(None),
             tools: Mutex::new(Vec::new()),
+            tool_annotations: Mutex::new(HashMap::new()),
             tool_properties: Mutex::new(HashMap::new()),
+            tools_changed: Arc::new(tokio::sync::Notify::new()),
             task_cancel: CancellationToken::new(),
             connection_cancel: Mutex::new(CancellationToken::new()),
             event_tx,
@@ -737,13 +745,18 @@ impl ServerHandle {
         let connect_fut: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<McpClient, McpError>> + Send + '_>,
         > = if let Some(url) = &self.config.url {
-            Box::pin(McpClient::connect_http(url, token.as_deref()))
+            Box::pin(McpClient::connect_http(
+                url,
+                token.as_deref(),
+                Some(self.tools_changed.clone()),
+            ))
         } else if let Some(cmd) = &self.config.command {
             Box::pin(McpClient::connect_command(
                 cmd,
                 &self.config.args,
                 &self.config.env,
                 self.config.cwd.as_deref(),
+                Some(self.tools_changed.clone()),
             ))
         } else {
             return Err(McpError::Config(
@@ -778,11 +791,12 @@ impl ServerHandle {
     }
 
     /// List the server's tools, remember them in place of the ones known
-    /// before, and return the new ones, whether this server's tools are
-    /// deferred, and which of the new ones are preloaded all the same. A known
-    /// tool the server no longer lists is reported removed, and a
-    /// [`preload`](McpServerConfig::preload) name it does not list is warned
-    /// about.
+    /// before, and return the new ones — and the known ones whose definition
+    /// or annotations changed, to be registered again in place — whether this
+    /// server's tools are deferred, and which of those returned are preloaded
+    /// all the same. A known tool the server no longer lists is reported
+    /// removed, and a [`preload`](McpServerConfig::preload) name it does not
+    /// list is warned about.
     async fn discover_and_emit(&self, client: &Arc<McpClient>) -> Result<Discovered, McpError> {
         let infos = tokio::time::timeout(self.config.tool_timeout(), client.list_tools())
             .await
@@ -797,10 +811,11 @@ impl ServerHandle {
         let mut added = Vec::new();
         let mut guard = self.tools.lock().await;
         let mut properties_guard = self.tool_properties.lock().await;
-        let old_names: std::collections::HashSet<String> =
-            guard.iter().map(|t| t.name.clone()).collect();
+        let mut annotations_guard = self.tool_annotations.lock().await;
+        let old_tools: HashMap<String, Tool> =
+            guard.drain(..).map(|t| (t.name.clone(), t)).collect();
+        let old_annotations = std::mem::take(&mut *annotations_guard);
         properties_guard.clear();
-        guard.clear();
 
         let mut taken = std::collections::HashSet::new();
         let mut preloaded = Vec::new();
@@ -824,7 +839,9 @@ impl ServerHandle {
                 description: tool.description.clone(),
                 parameters: tool.parameters.clone(),
             };
-            if !old_names.contains(&qualified) {
+            let unchanged = old_tools.get(&qualified) == Some(&definition)
+                && old_annotations.get(&qualified) == Some(&annotations);
+            if !unchanged {
                 if deferred && self.config.preloads(&tool.name) {
                     preloaded.push(qualified.clone());
                 }
@@ -837,9 +854,13 @@ impl ServerHandle {
                 added.push(mcp_tool);
             }
             properties_guard.insert(tool.name.clone(), schema_properties(&tool.parameters));
+            annotations_guard.insert(qualified, annotations);
             guard.push(definition);
         }
-        let mut removed: Vec<String> = old_names.difference(&taken).cloned().collect();
+        let mut removed: Vec<String> = old_tools
+            .into_keys()
+            .filter(|name| !taken.contains(name))
+            .collect();
         if !removed.is_empty() {
             removed.sort();
             self.emit(McpEvent::ToolsRemoved {
@@ -866,6 +887,7 @@ impl ServerHandle {
             });
         }
         self.tools.lock().await.clear();
+        self.tool_annotations.lock().await.clear();
         self.tool_properties.lock().await.clear();
     }
 
@@ -904,6 +926,7 @@ impl ServerHandle {
             tokio::select! {
                 _ = self.task_cancel.cancelled() => return WatchEnd::Closed,
                 _ = connection_cancel.cancelled() => return WatchEnd::Reconnect,
+                () = self.tools_changed.notified() => self.rediscover(client).await,
                 _ = tokio::time::sleep(interval) => {
                     if client.is_transport_closed() {
                         return WatchEnd::Closed;
@@ -916,6 +939,24 @@ impl ServerHandle {
                     refresh_at = None;
                 }
             }
+        }
+    }
+
+    /// List the tools again after the server said they changed, and announce
+    /// what did: new and changed tools registered, removed ones dropped.
+    async fn rediscover(&self, client: &Arc<McpClient>) {
+        match self.discover_and_emit(client).await {
+            Ok(discovered) => {
+                tracing::info!(
+                    "[mcp:{}] tools changed; listed them again",
+                    self.config.name
+                );
+                self.emit_added(discovered);
+            }
+            Err(e) => tracing::warn!(
+                "[mcp:{}] the server said its tools changed, but they could not be listed: {e}",
+                self.config.name
+            ),
         }
     }
 

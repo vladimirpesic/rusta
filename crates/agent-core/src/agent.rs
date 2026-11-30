@@ -1968,12 +1968,25 @@ impl Agent {
     }
 
     /// Register a dynamic tool. Its definition is withheld until the model
-    /// calls `select_tools`.
+    /// calls `select_tools`. One that replaces a loaded tool's changed
+    /// definition is delivered again, to a model that takes loaded tools on a
+    /// system message.
     pub fn register_dynamic_tool(
         &mut self,
         tool: Arc<dyn crate::agent_loop::types::ExecutableTool>,
     ) {
-        self.registry.lock_or_recover().register_dynamic(tool);
+        let name = tool.tool_definition().name.clone();
+        let changed = {
+            let mut registry = self.registry.lock_or_recover();
+            let changed = registry
+                .get(&name)
+                .is_some_and(|known| known.tool_definition() != tool.tool_definition());
+            registry.register_dynamic(tool);
+            changed
+        };
+        if changed && let Some(disclosure) = &self.tool_ctx.tool_disclosure {
+            disclosure.lock_or_recover().redeliver(&name);
+        }
     }
 
     /// Remove a tool from the registry.

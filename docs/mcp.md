@@ -108,9 +108,13 @@ Results keep everything the server sent:
 - resource links become `[resource: <name> <uri>]`;
 - audio and binary resources are saved there and named in the result.
 
-When a server answers a call with "method not found", its tools are listed
-again, and the ones it no longer lists are reported removed. A server whose
-connection drops is reconnected.
+A server that says its tools changed (`notifications/tools/list_changed`) is
+listed again at once: new tools are added and announced, dropped ones are
+reported removed, and a tool whose definition or annotations changed is
+replaced. When the model has loaded that tool and takes loaded tools on a system
+message, the new definition is sent again. A server that answers a call with
+"method not found" is listed again the same way. A server whose connection
+drops is reconnected.
 
 ## Authentication
 

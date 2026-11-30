@@ -99,6 +99,12 @@ impl ToolDisclosureState {
         self.delivered.clear();
     }
 
+    /// Deliver `name`'s definition again, if it is loaded: it changed since
+    /// it was put in the context.
+    pub fn redeliver(&mut self, name: &str) {
+        self.delivered.remove(name);
+    }
+
     /// The loaded tools whose definitions have not been put in the context
     /// yet, now counted as delivered. For a model that takes tools on a
     /// system message rather than in the top-level list.

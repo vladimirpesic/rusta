@@ -557,3 +557,61 @@ async fn rediscovery_reports_a_dropped_tool_removed() {
     assert_eq!(known, ["mcp__changing__keep", "mcp__changing__fresh"]);
     manager.stop_all();
 }
+
+/// A server that says its tools changed (`notifications/tools/list_changed`)
+/// has them listed again at once: a dropped tool is reported removed, and a
+/// new one — or one whose definition changed — added, to be registered in
+/// place.
+#[tokio::test]
+async fn a_tool_list_change_the_server_announces_is_picked_up() {
+    let (manager, mut events) = McpConnectionManager::new(
+        vec![fixture_config("announcing", "announcing_tools_server.py")],
+        Default::default(),
+    );
+    manager.start_all().await;
+    wait_connected(&manager, "announcing").await;
+    let first = next_event(&mut events, |event| match event {
+        McpEvent::ToolsAdded { tools, .. } => Some(tools),
+        _ => None,
+    })
+    .await;
+    assert_eq!(first.len(), 3);
+
+    let server = manager.get("announcing").expect("the server handle");
+    let output = server
+        .call_tool("switch", Some(serde_json::json!({})))
+        .await
+        .expect("the call succeeds");
+    assert_eq!(output.text(), "called switch");
+
+    let removed = next_event(&mut events, |event| match event {
+        McpEvent::ToolsRemoved { tools, .. } => Some(tools),
+        _ => None,
+    })
+    .await;
+    assert_eq!(removed, ["mcp__announcing__old"]);
+    let added = next_event(&mut events, |event| match event {
+        McpEvent::ToolsAdded { tools, .. } => Some(tools),
+        _ => None,
+    })
+    .await;
+    let added: Vec<(String, String)> = added
+        .iter()
+        .map(|tool| {
+            let definition = tool.tool_definition();
+            (definition.name.clone(), definition.description.clone())
+        })
+        .collect();
+    assert_eq!(
+        added,
+        [
+            (
+                "mcp__announcing__keep".to_string(),
+                "Keep things, now better".to_string()
+            ),
+            ("mcp__announcing__new".to_string(), "New tool".to_string()),
+        ],
+        "the changed tool is registered again, the unchanged one is not"
+    );
+    manager.stop_all();
+}

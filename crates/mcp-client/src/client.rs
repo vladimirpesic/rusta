@@ -1,16 +1,19 @@
+use std::sync::Arc;
+
 use rmcp::{
-    ServiceExt,
+    ClientHandler, ServiceExt,
     model::{
         CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
         ProtocolVersion, ResourceContents, ToolAnnotations,
     },
-    service::{RoleClient, RunningService, ServiceError},
+    service::{NotificationContext, RoleClient, RunningService, ServiceError},
     transport::{
         StreamableHttpClientTransport, TokioChildProcess,
         streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
 use tokio::process::Command;
+use tokio::sync::Notify;
 
 use crate::config::McpServerConfig;
 use crate::lenient_http::LenientHttpClient;
@@ -145,7 +148,7 @@ fn unknown_block(block: &impl serde::Serialize) -> McpBlock {
 
 /// An active connection to an MCP server.
 pub struct McpClient {
-    service: RunningService<RoleClient, ClientConfig>,
+    service: RunningService<RoleClient, RustaClient>,
     /// What a stdio server wrote to stderr lately; `None` for HTTP.
     stderr: Option<StderrTail>,
 }
@@ -260,13 +263,43 @@ fn client_info() -> ClientConfig {
     .with_protocol_version(ProtocolVersion::V_2024_11_05)
 }
 
+/// Rusta's side of an MCP connection: how it introduces itself
+/// ([`client_info`]), and a server's `notifications/tools/list_changed`,
+/// passed on to `tools_changed` for the tools to be listed again.
+struct RustaClient {
+    tools_changed: Option<Arc<Notify>>,
+}
+
+impl ClientHandler for RustaClient {
+    fn get_info(&self) -> ClientConfig {
+        client_info()
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        if let Some(changed) = &self.tools_changed {
+            changed.notify_one();
+        }
+    }
+}
+
 impl McpClient {
-    /// Connect to an MCP server described by `config`.
-    pub async fn connect(config: &McpServerConfig) -> Result<Self, McpError> {
+    /// Connect to an MCP server described by `config`. `tools_changed` is
+    /// notified when the server says its tools changed.
+    pub async fn connect(
+        config: &McpServerConfig,
+        tools_changed: Option<Arc<Notify>>,
+    ) -> Result<Self, McpError> {
         if let Some(url) = &config.url {
-            Self::connect_http(url, config.token.as_deref()).await
+            Self::connect_http(url, config.token.as_deref(), tools_changed).await
         } else if let Some(cmd) = &config.command {
-            Self::connect_command(cmd, &config.args, &config.env, config.cwd.as_deref()).await
+            Self::connect_command(
+                cmd,
+                &config.args,
+                &config.env,
+                config.cwd.as_deref(),
+                tools_changed,
+            )
+            .await
         } else {
             Err(McpError::Config(
                 "MCP server config must specify either `command` or `url`".to_string(),
@@ -274,12 +307,14 @@ impl McpClient {
         }
     }
 
-    /// Connect via stdio to a spawned child process.
+    /// Connect via stdio to a spawned child process. `tools_changed` is
+    /// notified when the server says its tools changed.
     pub async fn connect_command(
         cmd: &str,
         args: &[String],
         env: &std::collections::HashMap<String, String>,
         cwd: Option<&std::path::Path>,
+        tools_changed: Option<Arc<Notify>>,
     ) -> Result<Self, McpError> {
         let command = Self::build_command(cmd, args, env, cwd);
         let (transport, stderr) = TokioChildProcess::builder(command)
@@ -288,7 +323,7 @@ impl McpClient {
             .map_err(McpError::Transport)?;
         let tail = StderrTail::default();
         let drain = stderr.map(|stderr| drain_stderr(stderr, cmd.to_string(), tail.clone()));
-        match client_info().serve(transport).await {
+        match (RustaClient { tools_changed }).serve(transport).await {
             Ok(service) => Ok(Self {
                 service,
                 stderr: Some(tail),
@@ -305,8 +340,13 @@ impl McpClient {
         }
     }
 
-    /// Connect via streamable HTTP/SSE.
-    pub async fn connect_http(url: &str, token: Option<&str>) -> Result<Self, McpError> {
+    /// Connect via streamable HTTP/SSE. `tools_changed` is notified when the
+    /// server says its tools changed.
+    pub async fn connect_http(
+        url: &str,
+        token: Option<&str>,
+        tools_changed: Option<Arc<Notify>>,
+    ) -> Result<Self, McpError> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(url);
         if let Some(t) = token {
             config = config.auth_header(t);
@@ -319,7 +359,7 @@ impl McpClient {
         // instead of `202` do not kill the transport. See `lenient_http`.
         let http_client = LenientHttpClient::new(http_client);
         let transport = StreamableHttpClientTransport::with_client(http_client, config);
-        let service = client_info()
+        let service = RustaClient { tools_changed }
             .serve(transport)
             .await
             .map_err(|e| McpError::Init {
@@ -600,6 +640,7 @@ mod stderr_tests {
                 "echo 'fatal: no index at /nowhere/devscriptor.db' >&2; exit 3".to_string(),
             ],
             &std::collections::HashMap::new(),
+            None,
             None,
         )
         .await
