@@ -69,6 +69,17 @@ pub struct Cli {
     #[arg(long, default_value = ".")]
     pub cwd: PathBuf,
 
+    /// Work in a git worktree of `--cwd`'s repository: the one named, made
+    /// if it does not exist yet, or a new one named for the time. It is a
+    /// detached checkout of HEAD (or `--worktree-base`), kept until
+    /// `rusta worktree remove`.
+    #[arg(short = 'w', long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+    pub worktree: Option<String>,
+
+    /// The commit a new worktree is made from (default: HEAD).
+    #[arg(long, value_name = "REF", requires = "worktree")]
+    pub worktree_base: Option<String>,
+
     /// Permission mode (default, accept_edits, bypass_permissions).
     #[arg(long, env = "RUSTA_PERMISSION_MODE")]
     pub permission_mode: Option<String>,
@@ -398,6 +409,22 @@ pub enum SessionsAction {
     },
 }
 
+/// What `rusta worktree` does.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WorktreeAction {
+    /// List the repository's session worktrees: name, commit, whether they
+    /// hold uncommitted changes, and where they are.
+    List,
+    /// Remove a session worktree, with git's record of it.
+    Remove {
+        /// The worktree's name.
+        name: String,
+        /// Remove it even with uncommitted changes, which are lost.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 /// What a headless run does about background work once its prompt is
 /// answered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, serde::Deserialize)]
@@ -434,6 +461,11 @@ pub enum Commands {
     Sessions {
         #[command(subcommand)]
         action: SessionsAction,
+    },
+    /// The session worktrees (`-w`) of `--cwd`'s repository.
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
     },
     /// Copy a saved session into a new one, to continue it without changing
     /// the original.

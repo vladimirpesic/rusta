@@ -30,6 +30,7 @@ pub mod read_only_command;
 pub mod records;
 pub mod replace_file;
 pub mod session_lock;
+pub mod session_worktree;
 pub mod skills;
 pub mod stale_guard;
 pub mod steer;

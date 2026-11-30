@@ -530,8 +530,8 @@ fn copy_mode(from: &Path, to: &Path) {
 
 /// Link the repository's dependency folders into the worktree, where git
 /// ignores them — a link it does not ignore would be taken for the
-/// sub-agent's work — and the worktree has none.
-async fn link_dependencies(top: &Path, worktree: &Path) {
+/// sub-agent's work, or a session's — and the worktree has none.
+pub(crate) async fn link_dependencies(top: &Path, worktree: &Path) {
     #[cfg(unix)]
     for name in DEPENDENCY_DIRS {
         let (source, link) = (top.join(name), worktree.join(name));
@@ -592,7 +592,11 @@ async fn git_bytes(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Ve
 }
 
 /// [`git_bytes`] as text.
-async fn git_text(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
+pub(crate) async fn git_text(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<String, String> {
     git_bytes(dir, args, env)
         .await
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())

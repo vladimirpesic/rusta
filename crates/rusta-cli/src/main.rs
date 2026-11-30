@@ -148,6 +148,37 @@ async fn main() -> anyhow::Result<()> {
 
     cli.cwd = session_dir(&cli.cwd)?;
 
+    if let Some(cli::Commands::Worktree { action }) = &cli.command {
+        return worktree_command(&cli.cwd, action).await;
+    }
+    // A session in a worktree of its own works, and reads its project's
+    // config and instructions, there.
+    if let Some(name) = cli.worktree.clone() {
+        let name = Some(name.as_str()).filter(|name| !name.is_empty());
+        let worktree = agent_core::session_worktree::open(
+            &cli.cwd,
+            &rusta_data_dir()?,
+            name,
+            cli.worktree_base.as_deref(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("--worktree: {e}"))?;
+        match &worktree.made_from {
+            Some(commit) => eprintln!(
+                "rusta: working in the new worktree {} at {}, made from {}",
+                worktree.name,
+                worktree.path.display(),
+                &commit[..commit.len().min(12)]
+            ),
+            None => eprintln!(
+                "rusta: working in the worktree {} at {}",
+                worktree.name,
+                worktree.path.display()
+            ),
+        }
+        cli.cwd = session_dir(&worktree.cwd)?;
+    }
+
     // Trust is managed from the project config as written, before any of it
     // is applied.
     if let Some(cli::Commands::Trust { revoke, list, yes }) = &cli.command {
@@ -745,6 +776,50 @@ pub(crate) fn default_records_path(session: Option<&str>) -> Option<std::path::P
     let id = session.unwrap_or("default");
     agent_core::user_dirs::data_dir()
         .map(|d| d.join("rusta").join("records").join(format!("{id}.jsonl")))
+}
+
+/// Rusta's own data directory: `rusta` under the user's data folder.
+fn rusta_data_dir() -> anyhow::Result<std::path::PathBuf> {
+    agent_core::user_dirs::data_dir()
+        .map(|dir| dir.join("rusta"))
+        .ok_or_else(|| anyhow::anyhow!("there is no data directory for Rusta's files"))
+}
+
+/// `rusta worktree list` and `rusta worktree remove`, for the repository
+/// `cwd` is in.
+async fn worktree_command(
+    cwd: &std::path::Path,
+    action: &cli::WorktreeAction,
+) -> anyhow::Result<()> {
+    use agent_core::session_worktree;
+    let home = rusta_data_dir()?;
+    match action {
+        cli::WorktreeAction::List => {
+            let listed = session_worktree::list(cwd, &home)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if listed.is_empty() {
+                println!("This repository has no session worktrees.");
+            }
+            let width = listed.iter().map(|w| w.name.len()).max().unwrap_or(0);
+            for worktree in listed {
+                println!(
+                    "{:<width$}  {}{}  {}",
+                    worktree.name,
+                    worktree.head,
+                    if worktree.changed { ", changed" } else { "" },
+                    worktree.path.display()
+                );
+            }
+        }
+        cli::WorktreeAction::Remove { name, force } => {
+            let path = session_worktree::remove(cwd, &home, name, *force)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!("Removed the worktree {name} at {}.", path.display());
+        }
+    }
+    Ok(())
 }
 
 /// `--cwd` as the session's directory: its tools run there, and its config,

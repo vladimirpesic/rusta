@@ -516,6 +516,114 @@ async fn tools_run_in_the_given_cwd() {
     assert!(!started_in.path().join("where.txt").exists());
 }
 
+/// `-w` runs the session in a worktree of its own: its tools write there,
+/// not in the repository, and `rusta worktree` lists and removes it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worktree_session_works_apart_from_the_repository() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_bash_call("pwd > where.txt")),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_answer("done")),
+        )
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.path().join("README.md"), "hello\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "first"]);
+
+    let base_url = server.uri();
+    let output = run_rusta_with_path(
+        home.path(),
+        repo.path(),
+        &[
+            "--provider",
+            "kimi",
+            "--base-url",
+            &base_url,
+            "--yes",
+            "-w",
+            "fix",
+            "-p",
+            "where are you?",
+        ],
+        "/usr/bin:/bin",
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("working in the new worktree fix at"),
+        "{stderr}"
+    );
+    assert!(
+        !repo.path().join("where.txt").exists(),
+        "the repository is left alone"
+    );
+
+    let listed = run_rusta_with_path(
+        home.path(),
+        repo.path(),
+        &["worktree", "list"],
+        "/usr/bin:/bin",
+    )
+    .await;
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.starts_with("fix  "), "{listed}");
+    assert!(
+        listed.contains(", changed"),
+        "where.txt is the worktree's: {listed}"
+    );
+    let worktree = std::path::Path::new(listed.split_whitespace().last().unwrap());
+    assert_eq!(
+        std::path::Path::new(
+            std::fs::read_to_string(worktree.join("where.txt"))
+                .unwrap()
+                .trim()
+        ),
+        std::fs::canonicalize(worktree).unwrap()
+    );
+
+    let removed = run_rusta_with_path(
+        home.path(),
+        repo.path(),
+        &["worktree", "remove", "fix", "--force"],
+        "/usr/bin:/bin",
+    )
+    .await;
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!worktree.exists());
+}
+
 /// `/new` in the REPL ends the conversation in the records at once: a later
 /// `--resume` continues the new one, even though no turn followed it.
 #[tokio::test]

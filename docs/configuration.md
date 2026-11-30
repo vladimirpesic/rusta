@@ -17,7 +17,8 @@ Rusta **layers** its config files, lowest precedence first:
 1. `~/.config/rusta/config.toml` — user-wide, where `rusta init` stores your key
    (see [Where Rusta keeps its files](#where-rusta-keeps-its-files) for macOS and
    Windows);
-2. `.rusta.toml` in the session's working directory — project settings;
+2. `.rusta.toml` in the session's working directory (`--cwd`, or the worktree
+   `-w` gives the session) — project settings;
 3. a file named with `--config` or `RUSTA_CONFIG` — an explicit choice for one
    invocation.
 

@@ -239,6 +239,25 @@ The session index, `records/index.json`, is changed the same careful way: each
 process reads it again before it writes it, under a short lock, so a session
 another process started stays listed.
 
+**A worktree of its own.** `-w <NAME>` (or `--worktree <NAME>`) runs the
+session in a git worktree of `--cwd`'s repository, so that sessions working at
+once, or a session and you, do not change each other's files:
+
+- **What it holds:** a detached checkout of `HEAD`, or of the commit
+  `--worktree-base <REF>` names. Uncommitted work in the repository stays where
+  it is. The `node_modules`, `.venv` and `venv` folders at the repository's top
+  are linked into it on Linux and macOS.
+- **Where it is:** `~/.local/share/rusta/session-worktrees/<repository>-<key>/<name>`.
+  The session works in the folder it was started in, within the worktree.
+- **Its name:** one that exists is reused, so `-w <NAME> --session <ID> --resume`
+  continues in the same worktree. `-w` alone makes a new one, named for the time.
+- **How long it stays:** until `rusta worktree remove <NAME>`. `rusta worktree
+  list` shows the repository's worktrees, their commits, and which hold
+  uncommitted changes, which `remove` keeps unless given `--force`.
+- **Workspace trust** takes it as a folder of its own: its `.rusta.toml`
+  settings that need trust are asked about there, and `rusta -w <NAME> trust`
+  trusts it for headless runs (see [Workspace trust](permissions.md#workspace-trust)).
+
 **Titles.** A session without a title gets one after a completed turn in the
 REPL or the TUI, made from its first exchange:
 
@@ -311,4 +330,6 @@ seconds, is reported as such.
 | `rusta fork [<ID>] [--as <NEW-ID>] [--cwd <DIR>] [-y]` | Copy a saved session, with its todo list, goals, skills and the files it has read, into a new one — by default the latest one that ran in the directory — and print the command that resumes it. The original is left as it was, and keeps its scheduled prompts |
 | `rusta trust [-y] [--revoke] [--list]` | Show the settings in this folder's `.rusta.toml` that need trust, and trust the folder for them (`-y` without asking). `--revoke` forgets the folder, `--list` shows the trusted folders. See [Workspace trust](permissions.md#workspace-trust) |
 | `rusta export --session <ID> --output <PATH>` | Export a session to a ZIP archive: its records, its sidecars and the large tool results its records refer to — nothing of other sessions |
+| `rusta worktree list` | List the session worktrees (`-w`) of `--cwd`'s repository: name, commit, whether they hold uncommitted changes, and where they are |
+| `rusta worktree remove <NAME> [--force]` | Remove a session worktree, with git's record of it; `--force` removes one with uncommitted changes, which are lost |
 | `rusta tui` | The terminal UI (requires the `tui` feature) |
