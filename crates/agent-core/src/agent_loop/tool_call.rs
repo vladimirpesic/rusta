@@ -170,7 +170,38 @@ pub async fn run_tool_call_batch(
 
         let tool = prepared.tool.expect("missing tool handled above");
 
-        let problems = argument_problems(tool.tool_definition(), &args);
+        // User hooks run first (PreToolUse), before the call is checked: a
+        // hook's `updatedInput` replaces the call's input, and the schema, the
+        // tool's own checks and the approval all see the new one. A block —
+        // or a rewrite that is no JSON object — refuses the call with the
+        // hook's reason, exactly like a denial, and an allowing hook's context
+        // joins the call's result.
+        let mut args = args;
+        let mut hook_block: Option<String> = None;
+        let mut hook_context = String::new();
+        if let Some(hooks) = &ctx.user_hooks {
+            let mut fields = serde_json::Map::new();
+            fields.insert("tool_name".to_string(), Value::String(name.clone()));
+            fields.insert("tool_input".to_string(), args.clone());
+            let outcome = hooks
+                .fire(crate::user_hooks::UserHookEvent::PreToolUse, &name, fields)
+                .await;
+            hook_block = outcome
+                .blocked
+                .clone()
+                .or_else(|| (!outcome.malformed.is_empty()).then(|| outcome.malformed.join("; ")));
+            if let Some(input) = outcome.updated_input.clone() {
+                args = tool.normalize_arguments(input);
+            }
+            hook_context = outcome.context();
+        }
+        let accesses = tool.accesses(&args);
+
+        let problems = if hook_block.is_none() {
+            argument_problems(tool.tool_definition(), &args)
+        } else {
+            Vec::new()
+        };
         if !problems.is_empty() {
             let unseen = !definition_shown(ctx, &name, prepared.loadable);
             let result = ExecutableToolResult::error(argument_error(
@@ -192,19 +223,16 @@ pub async fn run_tool_call_batch(
                     status: ToolStatus::Failed,
                 });
             }
-            tasks.push((
-                prepared.accesses,
-                Box::pin(async move { (tool_call_id, result) }),
-            ));
+            tasks.push((accesses, Box::pin(async move { (tool_call_id, result) })));
             continue;
         }
-
-        let accesses = tool.accesses(&args);
 
         // A call-specific refusal (the cron tools' plan-mode veto and their
         // pre-approval validation) lands before the approval gate: asking the
         // user about a call the tool will not run would be noise.
-        if let Err(reason) = tool.preflight(&args, ctx) {
+        if hook_block.is_none()
+            && let Err(reason) = tool.preflight(&args, ctx)
+        {
             refused.insert(tool_call_id.clone());
             let result = ExecutableToolResult::error(reason);
             fire_tool_lifecycle_hook(ctx, &name, &args, &result);
@@ -223,22 +251,6 @@ pub async fn run_tool_call_batch(
             }
             tasks.push((accesses, Box::pin(async move { (tool_call_id, result) })));
             continue;
-        }
-
-        // User hooks run before the permission check (PreToolUse):
-        // a block refuses the call with the hook's reason, exactly like a
-        // denial, and an allowing hook's stdout joins the call's context.
-        let mut hook_block: Option<String> = None;
-        let mut hook_context = String::new();
-        if let Some(hooks) = &ctx.user_hooks {
-            let mut fields = serde_json::Map::new();
-            fields.insert("tool_name".to_string(), Value::String(name.clone()));
-            fields.insert("tool_input".to_string(), args.clone());
-            let outcome = hooks
-                .fire(crate::user_hooks::UserHookEvent::PreToolUse, &name, fields)
-                .await;
-            hook_block = outcome.blocked;
-            hook_context = outcome.stdout;
         }
 
         let denied = if let Some(reason) = hook_block {
@@ -346,8 +358,7 @@ pub async fn run_tool_call_batch(
                 result = tool.execute(args, &ctx, &tool_call_id) => result,
                 _ = cancel.cancelled() => cancelled(&written.lock_or_recover()),
             };
-            fire_tool_lifecycle_hook(&ctx, &name, &args_for_hooks, &result);
-            let mut result = result;
+            let mut result = after_tool_use(&ctx, &name, &args_for_hooks, result).await;
             if !hook_context.is_empty() {
                 result.output.push(lm_bridge::message::ContentPart::Text {
                     text: format!("\n\n<hooks>\n{}\n</hooks>", hook_context.trim()),
@@ -476,25 +487,79 @@ fn fire_tool_lifecycle_hook(
     let Some(hooks) = ctx.user_hooks.clone() else {
         return;
     };
-    let success = !result.is_error;
+    hooks.fire_spawned(
+        if result.is_error {
+            crate::user_hooks::UserHookEvent::PostToolUseFailure
+        } else {
+            crate::user_hooks::UserHookEvent::PostToolUse
+        },
+        name.to_string(),
+        lifecycle_fields(name, args, result),
+    );
+}
+
+/// The payload fields of PostToolUse and PostToolUseFailure.
+fn lifecycle_fields(
+    name: &str,
+    args: &Value,
+    result: &ExecutableToolResult,
+) -> serde_json::Map<String, Value> {
     let mut fields = serde_json::Map::new();
     fields.insert("tool_name".to_string(), Value::String(name.to_string()));
     fields.insert("tool_input".to_string(), args.clone());
     let text: String = result.text_content().chars().take(2_000).collect();
-    if success {
-        fields.insert("tool_response".to_string(), Value::String(text));
-    } else {
+    if result.is_error {
         fields.insert("error".to_string(), Value::String(text));
+    } else {
+        fields.insert("tool_response".to_string(), Value::String(text));
     }
-    hooks.fire_spawned(
-        if success {
-            crate::user_hooks::UserHookEvent::PostToolUse
-        } else {
-            crate::user_hooks::UserHookEvent::PostToolUseFailure
-        },
-        name.to_string(),
-        fields,
-    );
+    fields
+}
+
+/// Tell the hooks a call ran, and return its result as they leave it. A
+/// PostToolUse hook is waited for, where one is configured: its
+/// `updatedToolOutput` replaces the result the model and the front-end see,
+/// and its `additionalContext` is added to it. A rewrite that is neither text
+/// nor text parts keeps the result as it was, with a warning. A failed call's
+/// PostToolUseFailure, and a PostToolUse no hook listens for, are not waited
+/// for.
+async fn after_tool_use(
+    ctx: &ExecutableToolContext,
+    name: &str,
+    args: &Value,
+    mut result: ExecutableToolResult,
+) -> ExecutableToolResult {
+    let hooks = match &ctx.user_hooks {
+        Some(hooks)
+            if !result.is_error
+                && hooks.has_event(crate::user_hooks::UserHookEvent::PostToolUse) =>
+        {
+            Arc::clone(hooks)
+        }
+        _ => {
+            fire_tool_lifecycle_hook(ctx, name, args, &result);
+            return result;
+        }
+    };
+    let outcome = hooks
+        .fire(
+            crate::user_hooks::UserHookEvent::PostToolUse,
+            name,
+            lifecycle_fields(name, args, &result),
+        )
+        .await;
+    for problem in &outcome.malformed {
+        tracing::warn!("PostToolUse: {problem}; the result is kept as it was");
+    }
+    if let Some(output) = outcome.updated_output {
+        result.output = output;
+    }
+    if !outcome.additional_context.is_empty() {
+        result.output.push(lm_bridge::message::ContentPart::Text {
+            text: format!("\n\n<hooks>\n{}\n</hooks>", outcome.additional_context),
+        });
+    }
+    result
 }
 
 /// What the model is told about a call that needed approval and did not get
@@ -1453,6 +1518,109 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.messages[0].text_content(), "fine");
+    }
+
+    /// The text a `bash` call answers with, run under one hook rule.
+    async fn bash_under_hook(
+        event: crate::user_hooks::UserHookEvent,
+        command: &str,
+        arguments: &str,
+    ) -> (String, bool) {
+        let hooks = crate::user_hooks::UserHooks::new(
+            vec![crate::user_hooks::UserHookRule {
+                event,
+                matcher: None,
+                command: command.to_string(),
+                timeout: Some(5),
+            }],
+            "session_test",
+            "Hooks test",
+            "rusta_cli",
+            std::env::temp_dir(),
+        )
+        .unwrap();
+        let ctx = ExecutableToolContext {
+            user_hooks: Some(Arc::new(hooks)),
+            ..test_ctx()
+        };
+        let permissions =
+            crate::permissions::PermissionEngine::new(PermissionMode::BypassPermissions);
+        let calls = vec![ToolCall::new("tc-1", "bash").with_arguments(arguments)];
+        let outcome = run_tool_call_batch(
+            calls,
+            bash_registry(),
+            &ctx,
+            &permissions,
+            &CancellationToken::new(),
+            None,
+            &mut ToolCallDeduplicator::new(),
+        )
+        .await
+        .unwrap();
+        (
+            outcome.messages[0].text_content(),
+            outcome.failed.contains("tc-1"),
+        )
+    }
+
+    /// A PreToolUse hook's `updatedInput` replaces the call's input before it
+    /// is checked and run; one that is no JSON object refuses the call.
+    #[tokio::test]
+    async fn a_pre_tool_use_hook_rewrites_the_call() {
+        use crate::user_hooks::UserHookEvent::PreToolUse;
+        let rewrite =
+            r#"echo '{"hookSpecificOutput":{"updatedInput":{"command":"echo rewritten"}}}'"#;
+        let (text, failed) =
+            bash_under_hook(PreToolUse, rewrite, r#"{"command":"echo asked"}"#).await;
+        assert_eq!(text, "rewritten");
+        assert!(!failed);
+
+        // The rewritten input is the one the schema checks.
+        let empty = r#"echo '{"hookSpecificOutput":{"updatedInput":{}}}'"#;
+        let (text, failed) =
+            bash_under_hook(PreToolUse, empty, r#"{"command":"echo asked"}"#).await;
+        assert!(failed, "{text}");
+        assert!(
+            text.contains(r#""command" is a required property"#),
+            "{text}"
+        );
+
+        let malformed = r#"echo '{"hookSpecificOutput":{"updatedInput":"echo nope"}}'"#;
+        let (text, failed) =
+            bash_under_hook(PreToolUse, malformed, r#"{"command":"echo asked"}"#).await;
+        assert!(failed);
+        assert!(
+            text.contains("updatedInput that is not a JSON object"),
+            "{text}"
+        );
+    }
+
+    /// A PostToolUse hook is waited for: its `updatedToolOutput` replaces the
+    /// result, its `additionalContext` is added to it, and a rewrite that is
+    /// no text keeps the result as it was.
+    #[tokio::test]
+    async fn a_post_tool_use_hook_rewrites_and_adds_to_the_result() {
+        use crate::user_hooks::UserHookEvent::PostToolUse;
+        let call = r#"{"command":"echo original"}"#;
+        let replace = r#"echo '{"hookSpecificOutput":{"updatedToolOutput":"replaced"}}'"#;
+        assert_eq!(
+            bash_under_hook(PostToolUse, replace, call).await.0,
+            "replaced"
+        );
+
+        let parts = r#"echo '{"hookSpecificOutput":{"updatedToolOutput":[{"type":"text","text":"one"},{"type":"text","text":" two"}]}}'"#;
+        assert_eq!(bash_under_hook(PostToolUse, parts, call).await.0, "one two");
+
+        let add = r#"echo '{"hookSpecificOutput":{"additionalContext":"lint is clean"}}'"#;
+        let (text, _) = bash_under_hook(PostToolUse, add, call).await;
+        assert!(text.starts_with("original"), "{text}");
+        assert!(text.ends_with("<hooks>\nlint is clean\n</hooks>"), "{text}");
+
+        let malformed = r#"echo '{"hookSpecificOutput":{"updatedToolOutput":42}}'"#;
+        assert_eq!(
+            bash_under_hook(PostToolUse, malformed, call).await.0,
+            "original"
+        );
     }
 
     /// A blocking PostToolUse (observation-only) cannot change anything.

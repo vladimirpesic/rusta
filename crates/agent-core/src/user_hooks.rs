@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use lm_bridge::message::ContentPart;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::{io::AsyncWriteExt, process::Child};
@@ -84,6 +85,20 @@ impl UserHookEvent {
     #[must_use]
     pub fn is_blockable(self) -> bool {
         matches!(self, Self::PreToolUse | Self::UserPromptSubmit | Self::Stop)
+    }
+
+    /// Whether the event's hooks may give the `hookSpecificOutput` field
+    /// `field`; the others are ignored.
+    fn takes(self, field: &str) -> bool {
+        match field {
+            "additionalContext" => matches!(
+                self,
+                Self::SessionStart | Self::UserPromptSubmit | Self::PreToolUse | Self::PostToolUse
+            ),
+            "updatedInput" => self == Self::PreToolUse,
+            "updatedToolOutput" => self == Self::PostToolUse,
+            _ => false,
+        }
     }
 }
 
@@ -191,14 +206,117 @@ pub struct UserHooks {
     started: Instant,
 }
 
-/// What firing hooks produced.
+/// What firing hooks produced, the hooks' outputs merged in the order the
+/// config lists them.
 #[derive(Debug, Clone, Default)]
 pub struct HookOutcome {
     /// Set when a hook blocked the operation; the reason to show the user or
     /// feed back to the model. Never set for observation-only events.
     pub blocked: Option<String>,
-    /// stdout of the hooks that allowed, trimmed and concatenated.
+    /// stdout of the hooks that allowed with plain text, trimmed and
+    /// concatenated. A hook that printed structured output
+    /// (`hookSpecificOutput`) adds its `additional_context` instead.
     pub stdout: String,
+    /// `hookSpecificOutput.additionalContext` of the hooks that gave one,
+    /// concatenated: text for the model's context.
+    pub additional_context: String,
+    /// The last valid `hookSpecificOutput.updatedInput`: a tool call's new
+    /// input, a JSON object.
+    pub updated_input: Option<Value>,
+    /// The last valid `hookSpecificOutput.updatedToolOutput`: a tool call's
+    /// new result.
+    pub updated_output: Option<Vec<ContentPart>>,
+    /// What a hook's structured output got wrong, logged like a hook that
+    /// failed: a field of the wrong shape is never ignored in silence.
+    pub malformed: Vec<String>,
+}
+
+impl HookOutcome {
+    /// The text the hooks give the model's context: plain stdout and
+    /// `additionalContext`, in that order.
+    #[must_use]
+    pub fn context(&self) -> String {
+        [self.stdout.as_str(), self.additional_context.as_str()]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// Take in the stdout of one of `event`'s allowing hooks: plain text, or a
+    /// JSON object with `hookSpecificOutput`, of which the fields `event`
+    /// takes are read.
+    fn absorb(&mut self, event: UserHookEvent, command: &str, stdout: &str) {
+        let stdout = stdout.trim();
+        let Some(mut output) = structured_output(stdout) else {
+            append(&mut self.stdout, stdout);
+            return;
+        };
+        output.retain(|field, _| event.takes(field));
+        if let Some(context) = output.get("additionalContext") {
+            match context.as_str() {
+                Some(text) => append(&mut self.additional_context, text.trim()),
+                None => self.malformed.push(format!(
+                    "hook {command:?} gave an additionalContext that is not a string"
+                )),
+            }
+        }
+        if let Some(input) = output.get("updatedInput") {
+            if input.is_object() {
+                self.updated_input = Some(input.clone());
+            } else {
+                self.malformed.push(format!(
+                    "hook {command:?} gave an updatedInput that is not a JSON object"
+                ));
+            }
+        }
+        if let Some(output) = output.get("updatedToolOutput") {
+            match tool_output_parts(output) {
+                Some(parts) => self.updated_output = Some(parts),
+                None => self.malformed.push(format!(
+                    "hook {command:?} gave an updatedToolOutput that is neither a string nor \
+                     a list of text parts"
+                )),
+            }
+        }
+    }
+}
+
+/// `text` added to `into`, a blank line between them.
+fn append(into: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !into.is_empty() {
+        into.push_str("\n\n");
+    }
+    into.push_str(text);
+}
+
+/// A hook's `hookSpecificOutput`, when its stdout is a JSON object with one.
+fn structured_output(stdout: &str) -> Option<Map<String, Value>> {
+    if !stdout.starts_with('{') {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(stdout).ok()?;
+    parsed.get("hookSpecificOutput")?.as_object().cloned()
+}
+
+/// A tool result as a hook may give it: a string, or a list of
+/// `{"type": "text", "text": …}` parts.
+fn tool_output_parts(value: &Value) -> Option<Vec<ContentPart>> {
+    if let Some(text) = value.as_str() {
+        return Some(vec![ContentPart::text(text)]);
+    }
+    value
+        .as_array()?
+        .iter()
+        .map(|part| {
+            (part.get("type")?.as_str()? == "text")
+                .then(|| part.get("text")?.as_str().map(ContentPart::text))
+                .flatten()
+        })
+        .collect()
 }
 
 impl UserHooks {
@@ -315,15 +433,7 @@ impl UserHooks {
         let mut outcome = HookOutcome::default();
         for (command, result) in results {
             match result {
-                HookRun::Allow { stdout } => {
-                    let stdout = stdout.trim();
-                    if !stdout.is_empty() {
-                        if !outcome.stdout.is_empty() {
-                            outcome.stdout.push_str("\n\n");
-                        }
-                        outcome.stdout.push_str(stdout);
-                    }
-                }
+                HookRun::Allow { stdout } => outcome.absorb(event, &command, &stdout),
                 HookRun::Block { reason } if blockable => {
                     let reason = if reason.trim().is_empty() {
                         format!("hook {command:?} exited with code 2")
@@ -728,6 +838,43 @@ mod tests {
         let mut rest = Vec::new();
         flood.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty(), "the rest was drained");
+    }
+
+    /// Structured output merges in config order: `additionalContext` is
+    /// concatenated, the last valid rewrite wins, a malformed one is
+    /// reported, a field the event does not take is ignored, and plain stdout
+    /// stays plain.
+    #[tokio::test]
+    async fn structured_output_merges_in_config_order() {
+        let rule = |command: &str| UserHookRule {
+            event: UserHookEvent::PostToolUse,
+            matcher: None,
+            command: command.to_string(),
+            timeout: Some(5),
+        };
+        let hooks = test_hooks(vec![
+            rule(
+                r#"echo '{"hookSpecificOutput":{"additionalContext":"first","updatedToolOutput":"one"}}'"#,
+            ),
+            rule("echo plain words"),
+            rule(
+                r#"echo '{"hookSpecificOutput":{"additionalContext":"second","updatedToolOutput":[{"type":"text","text":"two"}],"updatedInput":[1]}}'"#,
+            ),
+            rule(r#"echo '{"hookSpecificOutput":{"updatedToolOutput":{"no":"text"}}}'"#),
+        ]);
+        let outcome = hooks
+            .fire(UserHookEvent::PostToolUse, "bash", Map::new())
+            .await;
+        assert_eq!(outcome.stdout, "plain words");
+        assert_eq!(outcome.additional_context, "first\n\nsecond");
+        assert_eq!(outcome.context(), "plain words\n\nfirst\n\nsecond");
+        assert_eq!(outcome.updated_output, Some(vec![ContentPart::text("two")]));
+        assert_eq!(
+            outcome.updated_input, None,
+            "PostToolUse takes no updatedInput"
+        );
+        assert_eq!(outcome.malformed.len(), 1, "{:?}", outcome.malformed);
+        assert!(outcome.malformed[0].contains("updatedToolOutput"));
     }
 
     /// A hook that floods its stdout is cut to the captured-output limit.

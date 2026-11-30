@@ -530,7 +530,13 @@ async fn main() -> anyhow::Result<()> {
     // while a rule listens for it.
     if let Some(hooks) = &user_hooks {
         let source = if cli.resume { "resume" } else { "startup" };
-        hooks::session_start(hooks, source, llm.model_name(), cli.profile.as_deref()).await;
+        let context =
+            hooks::session_start(hooks, source, llm.model_name(), cli.profile.as_deref()).await;
+        // What the hooks tell the model about the session, before its first
+        // prompt, unseen by the user.
+        if !context.is_empty() {
+            agent.lock().await.add_system_reminder(&context);
+        }
         if hooks.has_event(agent_core::user_hooks::UserHookEvent::SessionHeartbeat) {
             hooks::spawn_heartbeat(Arc::clone(hooks));
         }

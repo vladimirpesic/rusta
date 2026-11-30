@@ -29,9 +29,15 @@ pub fn build(
     Ok(Some(Arc::new(hooks)))
 }
 
-/// Fire SessionStart after the session starts or resumes. `source` is
-/// `startup` or `resume`, the matcher's input.
-pub async fn session_start(hooks: &UserHooks, source: &str, model: &str, profile: Option<&str>) {
+/// Fire SessionStart after the session starts or resumes, and return the
+/// `additionalContext` its hooks give the model. `source` is `startup` or
+/// `resume`, the matcher's input.
+pub async fn session_start(
+    hooks: &UserHooks,
+    source: &str,
+    model: &str,
+    profile: Option<&str>,
+) -> String {
     let mut fields = serde_json::Map::new();
     fields.insert(
         "source".to_string(),
@@ -45,9 +51,13 @@ pub async fn session_start(hooks: &UserHooks, source: &str, model: &str, profile
         "profile".to_string(),
         serde_json::Value::String(profile.unwrap_or("").to_string()),
     );
-    hooks
+    let outcome = hooks
         .fire(UserHookEvent::SessionStart, source, fields)
         .await;
+    for problem in &outcome.malformed {
+        tracing::warn!("SessionStart: {problem}");
+    }
+    outcome.additional_context
 }
 
 /// How [`session_end`] finished.

@@ -1657,8 +1657,9 @@ impl Agent {
     ) -> Result<StepResult, AgentError> {
         let prompt = Arc::<str>::from(text.as_str());
         // UserPromptSubmit runs before the user's message lands. Allowing
-        // hooks may add stdout to the context; it is folded into the prompt
-        // message rather than added as a separate one.
+        // hooks may add their stdout or `additionalContext` to the context;
+        // it is folded into the prompt message rather than added as a
+        // separate one.
         // A blocking hook skips the model call entirely, with its reason as
         // the error. A scheduled or continuation prompt is no user input.
         let text = match &self.tool_ctx.user_hooks {
@@ -1678,10 +1679,14 @@ impl Agent {
                 if let Some(reason) = outcome.blocked {
                     return Err(AgentError::HookBlocked(reason));
                 }
-                if outcome.stdout.is_empty() {
+                for problem in &outcome.malformed {
+                    tracing::warn!("UserPromptSubmit: {problem}");
+                }
+                let context = outcome.context();
+                if context.is_empty() {
                     text
                 } else {
-                    format!("{text}\n\n{}", outcome.stdout)
+                    format!("{text}\n\n{context}")
                 }
             }
             _ => text,

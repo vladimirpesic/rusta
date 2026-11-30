@@ -251,6 +251,41 @@ command = "echo context from hook"
     );
 }
 
+/// A SessionStart hook's `additionalContext` reaches the model before the
+/// first prompt; its plain stdout does not.
+#[tokio::test]
+async fn session_start_context_reaches_the_model() {
+    let server = mock_endpoint().await;
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let hooks = r#"[[hooks]]
+event = "SessionStart"
+command = "echo '{\"hookSpecificOutput\":{\"additionalContext\":\"the build is red on main\"}}'"
+
+[[hooks]]
+event = "SessionStart"
+command = "echo just a notice"
+"#;
+    let args = session_args(&server);
+    let output = rusta(
+        home.path(),
+        repo.path(),
+        Some(hooks),
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+    .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let requests = server.received_requests().await.unwrap_or_default();
+    let chat = requests
+        .iter()
+        .find(|request| request.url.path() == "/chat/completions")
+        .expect("a chat request");
+    let first = String::from_utf8_lossy(&chat.body).into_owned();
+    assert!(first.contains("the build is red on main"), "{first}");
+    assert!(!first.contains("just a notice"), "{first}");
+}
+
 /// A project `.rusta.toml` declaring hooks is refused: the session does not
 /// start, and nothing the hook would have done happened.
 #[tokio::test]
