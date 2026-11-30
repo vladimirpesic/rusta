@@ -16,7 +16,8 @@ A lean, native Rust coding agent for the terminal, built for **Kimi**,
   stream), an interactive REPL, and an optional terminal UI.
 - **Agentic tooling:** file, shell, web and media tools; background tasks;
   sub-agents and agent swarms, each optionally in a git worktree of its own and
-  held to a check command; scheduled prompts; goals; skills; plan mode.
+  held to a check command; scheduled prompts; goals, checked against the
+  conversation before they count as done; skills; plan mode; hooks.
 - **Code intelligence that watches the edits:** with Devscriptor, the language
   server's errors in each file the agent writes come with the write's result,
   and a turn does not end on a file it broke unawares.
@@ -27,13 +28,15 @@ A lean, native Rust coding agent for the terminal, built for **Kimi**,
   commands and secrets, API keys withheld from the environment of every command
   and server it starts, a write guard, and workspace trust for project config.
   Commands that can only read the workspace run without asking.
-- **Durable sessions:** JSONL records, resume, fork, export, and automatic
-  context compaction, measured as the model counts tokens, that brings back the
-  files the agent was working with. The agent is told of the changes made to
-  its files behind its back.
+- **Durable sessions:** JSONL records; resume, with the prompt the conversation
+  was sent, so the provider's cache still serves it; fork, export, a git
+  worktree of its own (`-w`), and automatic context compaction, measured as the
+  model counts tokens, that brings back the files the agent was working with.
+  The agent is told of the changes made to its files behind its back.
 - **Usage and cost:** `/usage` shows the session's tokens, what the prompt cache
-  served, and the cost at the provider's published prices; a cache that keeps
-  missing is reported.
+  served, the cost at the provider's published prices, and what the plan's
+  windows or the account's balance have left; a cache that keeps missing is
+  reported.
 - A **single self-contained binary** for Linux, macOS and Windows.
 
 ## Install

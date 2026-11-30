@@ -212,8 +212,9 @@ project's config and instruction files are read from there.
 **The system prompt** is recorded with the conversation. A resume sends it
 again, as it was, when what it is built from is unchanged — all of it but the
 folder listings, which change with every file written. The provider's prompt
-cache then still holds the conversation. When something it is built from changed, the new prompt is sent
-and recorded, as it is when `/reload` finds a change mid-session.
+cache then still holds the conversation. When something it is built from
+changed, the new prompt is sent and recorded, as it is when `/reload` finds a
+change mid-session.
 
 **One process at a time.** Two Rusta processes on one session — two terminals on
 the `default` session, a REPL and a `-p` run on the same `--session` — would
@@ -256,7 +257,8 @@ once, or a session and you, do not change each other's files:
   uncommitted changes, which `remove` keeps unless given `--force`.
 - **Workspace trust** takes it as a folder of its own: its `.rusta.toml`
   settings that need trust are asked about there, and `rusta -w <NAME> trust`
-  trusts it for headless runs (see [Workspace trust](permissions.md#workspace-trust)).
+  trusts it for headless runs (see
+  [Workspace trust](permissions.md#workspace-trust)).
 
 **Titles.** A session without a title gets one after a completed turn in the
 REPL or the TUI, made from its first exchange:
