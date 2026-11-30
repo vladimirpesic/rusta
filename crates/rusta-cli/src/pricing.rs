@@ -93,6 +93,7 @@ const ZAI: &[(&str, ModelPrice)] = &[
     ("glm-5.3", ModelPrice::flat(1.4, 0.26, 4.4)),
     ("glm-5.3-flash", ModelPrice::flat(0.15, 0.03, 0.5)),
     ("glm-5.3-flashx", ModelPrice::flat(0.37, 0.075, 1.25)),
+    ("glm-5.3-flashx-legal", ModelPrice::flat(0.37, 0.075, 1.25)),
     ("glm-5.2", ModelPrice::flat(1.4, 0.26, 4.4)),
     ("glm-5.1", ModelPrice::flat(1.4, 0.26, 4.4)),
     ("glm-5", ModelPrice::flat(1.0, 0.2, 3.2)),

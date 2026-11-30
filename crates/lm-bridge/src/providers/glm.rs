@@ -168,6 +168,7 @@ impl GlmChatProvider {
             }
             "glm-5v-turbo"
             | "glm-5.3-flashx"
+            | "glm-5.3-flashx-legal"
             | "glm-4.5-x"
             | "glm-4.5-airx"
             | "glm-4.7-flashx"
@@ -261,6 +262,7 @@ impl GlmChatProvider {
                 ("glm-5.3", 1_048_576),
                 ("glm-5.3-flash", 1_048_576),
                 ("glm-5.3-flashx", 1_048_576),
+                ("glm-5.3-flashx-legal", 1_048_576),
                 // Z.AI documents no window for GLM-5.4; it is GLM-5.3's.
                 ("glm-5.4", 1_048_576),
             ]
@@ -532,6 +534,7 @@ impl GlmChatProvider {
             ("glm-5.3", 1_048_576),
             ("glm-5.3-flash", 1_048_576),
             ("glm-5.3-flashx", 1_048_576),
+            ("glm-5.3-flashx-legal", 1_048_576),
             ("glm-5.2", 1_048_576),
             ("glm-5.1", 200_000),
             ("glm-5", 200_000),
@@ -981,6 +984,7 @@ mod tests {
             "glm-5.4",
             "glm-5.3-flash",
             "glm-5.3-flashx",
+            "glm-5.3-flashx-legal",
             "glm-5v-turbo",
             "glm-5v-turbo[1m]",
             "glm-4.6v",
@@ -1720,6 +1724,7 @@ mod tests {
             ("glm-5.3", 1_048_576u64),
             ("glm-5.3-flash", 1_048_576),
             ("glm-5.3-flashx", 1_048_576),
+            ("glm-5.3-flashx-legal", 1_048_576),
             ("glm-5.2", 1_048_576),
             ("glm-5.1", 200_000),
             ("glm-5", 200_000),

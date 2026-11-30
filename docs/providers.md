@@ -270,7 +270,8 @@ thinking is on. Sampling is clamped to Z.AI's documented ranges (temperature
 - **Images** go out as `data:` URLs in PNG, JPEG or WebP. GIF and BMP are
   converted first: Z.AI reads only a GIF's first frame and refuses BMP.
 - **Video** goes inline.
-- **`glm-5.3-flashx`** is the faster variant, on the pay-per-token platform only.
+- **`glm-5.3-flashx`** is the faster variant, and **`glm-5.3-flashx-legal`** its
+  variant for legal work, both on the pay-per-token platform only.
 
 GLM's vision line takes images: `glm-5.4`, `glm-5.3-flash*`, `glm-5v-turbo`, `glm-4.6v*`
 (128K) and `glm-4.5v` (64K). Every other GLM is text-only, and Z.AI refuses an
@@ -290,6 +291,9 @@ different model:
 | `glm-4.5-flash`, `glm-4.7-flash`, `glm-4.6v`, `glm-4.6v-flash`, `glm-4.5v` | Served under their own names, but undocumented |
 | `glm-5v-turbo`, `glm-5.3-flashx` | Refused with `1311` |
 | `glm-4.5-x`, `glm-4.5-airx`, `glm-4.7-flashx`, `glm-4.6v-flashx`, `glm-4-32b-0414-128k` | Refused with `1113`: billed per token, outside the plan |
+
+`glm-5.3-flashx-legal`, the variant of FlashX for legal work, is not in the plan
+either: Z.AI lists it among the pay-per-token models alone.
 
 Z.AI's devpack overview documents the routing of GLM-5.2, 5.1 and 4.7, and
 Z.AI announced GLM-5.4 for every Coding Plan; the rest of the table comes from
