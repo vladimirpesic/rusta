@@ -29,6 +29,11 @@ pub const SESSION_LOCK_ENV: &str = "RUSTA_SESSION_LOCK";
 
 const LOCK_FILE_VERSION: u32 = 1;
 
+/// How much later than its lock a holder's process may seem to have started,
+/// in milliseconds: the start times the system gives are rounded, to the
+/// boot time's second on Linux and to the second on macOS.
+const START_TIME_SLACK_MS: i64 = 2_000;
+
 /// Who holds a session's lock, as its lock file names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockHolder {
@@ -313,7 +318,9 @@ impl SessionLocks {
     }
 
     /// Whether `holder` still runs: another host's is taken to; a process
-    /// here must exist, not be a zombie, and have taken the lock since boot.
+    /// here must exist, not be a zombie, have taken the lock since boot, and
+    /// have started before it took the lock — a process that started after
+    /// is another program the system gave the holder's PID to.
     fn alive(&self, holder: &LockHolder) -> bool {
         if !holder.hostname.is_empty() && holder.hostname != self.hostname {
             return true;
@@ -321,7 +328,11 @@ impl SessionLocks {
         if !system::process_alive(holder.pid) {
             return false;
         }
-        system::boot_time_millis().is_none_or(|boot| holder.started_at >= boot)
+        if system::boot_time_millis().is_some_and(|boot| holder.started_at < boot) {
+            return false;
+        }
+        system::process_started_millis(holder.pid)
+            .is_none_or(|started| started <= holder.started_at + START_TIME_SLACK_MS)
     }
 }
 
@@ -410,6 +421,63 @@ mod system {
                 Err(_) => true,
             }
         }
+    }
+
+    /// When process `pid` started, in milliseconds since the epoch, where it
+    /// can be read.
+    pub fn process_started_millis(pid: u32) -> Option<i64> {
+        #[cfg(target_os = "linux")]
+        {
+            // The 22nd field, after the parenthesised command name: clock ticks
+            // since boot, at the kernel's fixed user-space rate of 100 a second.
+            const TICKS_PER_SECOND: i64 = 100;
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (_, rest) = stat.rsplit_once(')')?;
+            let ticks: i64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+            Some(boot_time_millis()? + ticks * 1000 / TICKS_PER_SECOND)
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            // How long it has run, `[[dd-]hh:]mm:ss`, which reads the same in
+            // every locale.
+            let out = crate::child_env::std_command("ps")
+                .args(["-p", &pid.to_string(), "-o", "etime="])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())?;
+            let elapsed = elapsed_seconds(String::from_utf8_lossy(&out.stdout).trim())?;
+            Some(chrono::Utc::now().timestamp_millis() - elapsed * 1000)
+        }
+        #[cfg(windows)]
+        {
+            let script = format!(
+                "[DateTimeOffset]::new((Get-Process -Id {pid}).StartTime).ToUnixTimeMilliseconds()"
+            );
+            let out = crate::child_env::std_command("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())?;
+            String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+        }
+    }
+
+    /// The seconds `ps -o etime=` names: `[[dd-]hh:]mm:ss`.
+    #[cfg(any(test, all(unix, not(target_os = "linux"))))]
+    pub fn elapsed_seconds(etime: &str) -> Option<i64> {
+        let (days, clock) = match etime.split_once('-') {
+            Some((days, clock)) => (days.parse::<i64>().ok()?, clock),
+            None => (0, etime),
+        };
+        let mut seconds = 0i64;
+        for part in clock.split(':') {
+            seconds = seconds * 60 + part.parse::<i64>().ok()?;
+        }
+        Some(days * 86_400 + seconds)
     }
 
     /// When the system booted, in milliseconds since the epoch, where it
@@ -574,6 +642,36 @@ mod tests {
         let garbled = session(dir.path(), "garbled");
         std::fs::write(garbled.lock_path(), b"{not json").unwrap();
         assert!(ours.lease(&garbled).is_ok());
+    }
+
+    /// A lock whose pid now belongs to a process that started after the lock
+    /// was taken is another program's pid: the lock is taken over.
+    #[test]
+    fn a_holder_whose_pid_was_given_to_a_later_process_is_taken_over() {
+        let Some(started) = system::process_started_millis(std::process::id()) else {
+            return;
+        };
+        assert!(started <= chrono::Utc::now().timestamp_millis() + START_TIME_SLACK_MS);
+        let dir = tempfile::tempdir().unwrap();
+        // This very process, as if it held a lock taken a minute before it
+        // started, and after the boot.
+        let reused = session(dir.path(), "reused");
+        let taken_at = started - 60_000;
+        if system::boot_time_millis().is_some_and(|boot| taken_at < boot) {
+            return;
+        }
+        plant(&reused, std::process::id(), &system::hostname(), taken_at);
+        assert!(locks("rusta headless").lease(&reused).is_ok());
+    }
+
+    /// `ps -o etime=` reads as seconds in each of its forms.
+    #[test]
+    fn elapsed_times_read_as_seconds() {
+        assert_eq!(system::elapsed_seconds("05"), Some(5));
+        assert_eq!(system::elapsed_seconds("01:05"), Some(65));
+        assert_eq!(system::elapsed_seconds("02:01:05"), Some(7_265));
+        assert_eq!(system::elapsed_seconds("3-02:01:05"), Some(266_465));
+        assert_eq!(system::elapsed_seconds("garbled"), None);
     }
 
     /// Another host's lock is taken to be alive; taking over removes it.

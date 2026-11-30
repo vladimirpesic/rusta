@@ -218,8 +218,9 @@ records grown, reloads them, and goes on with the other's turns in its history.
   The REPL asks to retry or cancel, and once a retry is refused too, offers to
   take the session over. The TUI puts the message back in the input, to send
   again, and `/takeover` takes the session over.
-- **When the holder is gone** — its process has exited, is a zombie, or started
-  before the last boot — the lock is taken over without asking.
+- **When the holder is gone** — its process has exited or is a zombie, the lock
+  was written before the last boot, or the process ID now belongs to a process
+  started after the lock was written — the lock is taken over without asking.
 - **Turning it off:** `RUSTA_SESSION_LOCK=0`. A lock that cannot be written,
   such as in a read-only data directory, lets the session run unlocked, with a
   warning.
