@@ -348,11 +348,12 @@ pub struct ExecutableToolContext {
     /// See [`crate::stale_guard`].
     pub stale_guard: Arc<Mutex<crate::stale_guard::StaleGuard>>,
     /// The calling agent's conversation, for a sub-agent spawned with
-    /// `fork: true`.
+    /// `fork: true`, and for the goal judge to read when `update_goal` marks a
+    /// goal complete.
     ///
-    /// Filled by the turn loop only for the batch that actually asked to fork,
+    /// Filled by the turn loop only for the batch that actually asked for it,
     /// and cleared afterwards. Snapshotting unconditionally would clone the
-    /// whole conversation on every step of every turn to serve a tool that is
+    /// whole conversation on every step of every turn to serve tools that are
     /// almost never called; a stale snapshot left behind would silently seed a
     /// later fork from the wrong point.
     pub fork_source: Arc<Mutex<Option<ForkSource>>>,
@@ -364,11 +365,13 @@ pub struct ExecutableToolContext {
     /// How many sub-agent spawns deep this agent is. `0` is the session's own
     /// agent; a sub-agent it spawns runs at `1`, and so on.
     pub depth: usize,
-    /// Tokens the session's sub-agents spent and no turn of the session's own
-    /// agent has reported yet. Shared by the whole tree of agents: each
-    /// sub-agent step adds its usage, and each turn of the session's agent
-    /// takes what has gathered into its own ([`run_turn`](fn@crate::agent_loop::run_turn)).
-    pub subagent_usage: Arc<Mutex<lm_bridge::usage::TokenUsage>>,
+    /// Tokens spent by model requests other than the steps of the session's
+    /// own agent — its sub-agents' steps, the goal judge's checks — that no
+    /// turn of the session's agent has reported yet. Shared by the whole tree
+    /// of agents: each such request adds its usage, and each turn of the
+    /// session's agent takes what has gathered into its own
+    /// ([`run_turn`](fn@crate::agent_loop::run_turn)).
+    pub unreported_usage: Arc<Mutex<lm_bridge::usage::TokenUsage>>,
     /// The tool the agent's `write_file` and `edit_file` results are checked
     /// with: the qualified name of a language server's diagnostics tool, such
     /// as Devscriptor's `get_diagnostics` ([`crate::edit_checks`]). `None`
@@ -407,6 +410,10 @@ pub struct ExecutableToolContext {
     /// Whether repeated tool calls earn reminders and, in the end, stop the
     /// turn (`repeat_breaker`). Sub-agents inherit it.
     pub repeat_breaker: bool,
+    /// Whether a goal the model marks complete is first checked by the model
+    /// against the conversation (`goal_judge`,
+    /// [`crate::tools::builtin::UpdateGoalTool`]).
+    pub goal_judge: bool,
     /// How long each `agent_swarm` member may run (`swarm_timeout_ms`);
     /// `None` leaves members unbounded. Sub-agents inherit it.
     pub swarm_timeout: Option<std::time::Duration>,
@@ -483,7 +490,7 @@ impl Default for ExecutableToolContext {
             fork_source: Arc::default(),
             fork_prefix_baseline: Arc::default(),
             depth: 0,
-            subagent_usage: Arc::default(),
+            unreported_usage: Arc::default(),
             usage_ledger: Arc::default(),
             diagnostics_tool: None,
             edit_checks: Arc::default(),
@@ -493,6 +500,7 @@ impl Default for ExecutableToolContext {
             compaction_max_attempts: crate::context::DEFAULT_COMPACTION_MAX_ATTEMPTS,
             readable_paths: Vec::new(),
             repeat_breaker: true,
+            goal_judge: true,
             swarm_timeout: Some(DEFAULT_SWARM_TIMEOUT),
             swarm_max_concurrency: None,
             dangerous_command_guard: true,

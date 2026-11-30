@@ -282,6 +282,14 @@ envelope ahead of your next message. A fire never lands mid-turn.
   completed, paused, blocked or out of its token budget. `/goal` manages them
   from the REPL and the TUI, and a headless run keeps going while a goal is
   active.
+- **The goal judge.** When the model marks a goal complete, the same model
+  first checks that claim against the conversation, in one request that the
+  prompt cache mostly serves. It looks for evidence: changes made, and commands
+  whose output shows they work. A plan or a statement that something works does
+  not count. When something is missing, the goal stays active and the model is
+  told what, to work on. After two such refusals the next claim is taken, and
+  so is a claim the judge could not check. `goal_judge = false` (or
+  `--goal-judge=false`, `RUSTA_GOAL_JUDGE=0`) turns it off.
 - **`skill`** lists each skill the model may run. Each entry gives the skill's
   `description` (or, without one, its first line, cut to 250 characters) and its
   `when_to_use`. A skill whose frontmatter sets `disable_model_invocation: true`

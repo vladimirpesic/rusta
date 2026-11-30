@@ -54,15 +54,22 @@ pub struct TurnContext<'a> {
 /// Matched on the tool name and argument rather than announced by the tool,
 /// because the snapshot has to be taken by the loop — only it holds the
 /// conversation — and it must be taken before the tool runs.
-fn requests_fork(tool_calls: &[lm_bridge::message::ToolCall]) -> bool {
+fn reads_the_conversation(tool_calls: &[lm_bridge::message::ToolCall]) -> bool {
     tool_calls.iter().any(|tc| {
-        (tc.name == "agent" || tc.name == "agent_swarm")
-            && tc
-                .arguments
+        let arguments = || {
+            tc.arguments
                 .as_deref()
                 .and_then(|a| serde_json::from_str::<serde_json::Value>(a).ok())
+        };
+        match tc.name.as_str() {
+            "agent" | "agent_swarm" => arguments()
                 .and_then(|v| v.get("fork").and_then(serde_json::Value::as_bool))
-                .unwrap_or(false)
+                .unwrap_or(false),
+            "update_goal" => arguments().is_some_and(|v| {
+                v.get("status").and_then(serde_json::Value::as_str) == Some("complete")
+            }),
+            _ => false,
+        }
     })
 }
 
@@ -745,7 +752,7 @@ pub async fn run_turn(
                 // branch, so it already signals a finished turn. Its usage is
                 // the turn's.
                 return Ok(StepResult {
-                    usage: with_subagent_usage(tool_ctx, usage),
+                    usage: with_unreported_usage(tool_ctx, usage),
                     ..step
                 });
             }
@@ -788,12 +795,13 @@ pub async fn run_turn(
         }
 
         // A fork inherits the conversation *including* the `agent` call asking
-        // for it, which is why the snapshot is taken here — after the assistant
-        // message is recorded, before the batch runs. Only when a fork was
-        // actually requested: this clones the whole conversation, and doing that
-        // on every step to serve a tool that is almost never called would be a
-        // per-step cost paid for nothing.
-        if requests_fork(step.tool_calls()) {
+        // for it, and the goal judge reads it, which is why the snapshot is
+        // taken here — after the assistant message is recorded, before the
+        // batch runs. Only when a fork was actually requested, or a goal marked
+        // complete: this clones the whole conversation, and doing that on every
+        // step to serve tools that are almost never called would be a per-step
+        // cost paid for nothing.
+        if reads_the_conversation(step.tool_calls()) {
             *tool_ctx.fork_source.lock_or_recover() = Some(ForkSource {
                 system_prompt: context.system_prompt().to_string(),
                 history: context.fork_snapshot(),
@@ -911,7 +919,7 @@ fn with_turn_usage(
 ) -> StepResult {
     report_subagent_usage(tool_ctx, &result.usage);
     result.usage.add(&earlier);
-    result.usage = with_subagent_usage(tool_ctx, result.usage);
+    result.usage = with_unreported_usage(tool_ctx, result.usage);
     result
 }
 
@@ -919,18 +927,18 @@ fn with_turn_usage(
 /// added to the tree's shared tally. The session's own steps are its turn's.
 fn report_subagent_usage(tool_ctx: &ExecutableToolContext, step: &TokenUsage) {
     if tool_ctx.depth > 0 {
-        tool_ctx.subagent_usage.lock_or_recover().add(step);
+        tool_ctx.unreported_usage.lock_or_recover().add(step);
     }
 }
 
 /// A turn's usage, for the session's own agent with the tokens its sub-agents
-/// spent since its last turn reported them: a turn reports every model call
-/// it caused, which is what `--stream-json`'s `usage` shows and a goal's
-/// token budget counts. A sub-agent's turn reports its own.
-fn with_subagent_usage(tool_ctx: &ExecutableToolContext, mut usage: TokenUsage) -> TokenUsage {
+/// and the goal judge spent since its last turn reported them: a turn reports
+/// every model call it caused, which is what `--stream-json`'s `usage` shows
+/// and a goal's token budget counts. A sub-agent's turn reports its own.
+fn with_unreported_usage(tool_ctx: &ExecutableToolContext, mut usage: TokenUsage) -> TokenUsage {
     if tool_ctx.depth == 0 {
         usage.add(&std::mem::take(
-            &mut *tool_ctx.subagent_usage.lock_or_recover(),
+            &mut *tool_ctx.unreported_usage.lock_or_recover(),
         ));
     }
     usage

@@ -1,7 +1,8 @@
 //! What a session's model requests used and cost, for `/usage`.
 //!
 //! Every request a session makes — its own agent's steps, its sub-agents',
-//! the handoffs and the summaries that compaction writes — is recorded here
+//! the handoffs, the summaries that compaction writes and the goal judge's
+//! checks — is recorded here
 //! as the provider reported it: the prompt's tokens, the part read from the
 //! provider's prompt cache and the part written to it, and the reply's. One
 //! ledger serves the whole tree of agents, so its totals are the session's.

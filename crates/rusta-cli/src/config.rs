@@ -128,6 +128,9 @@ pub struct Config {
     /// language servers, and give the agent its errors with the call's result.
     /// Defaults to true.
     pub diagnostics_after_edit: Option<bool>,
+    /// Check a goal the model marks complete against the conversation before
+    /// it is marked so. Defaults to true.
+    pub goal_judge: Option<bool>,
     /// Title an untitled session after a completed turn in the REPL or the
     /// TUI, from its first exchange.
     /// Defaults to true.
@@ -451,6 +454,7 @@ impl Config {
             &mut self.diagnostics_after_edit,
             higher.diagnostics_after_edit,
         );
+        overlay_opt(&mut self.goal_judge, higher.goal_judge);
         overlay_opt(&mut self.auto_session_title, higher.auto_session_title);
         overlay_opt(
             &mut self.dangerous_command_guard,

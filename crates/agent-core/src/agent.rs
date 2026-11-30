@@ -596,6 +596,14 @@ impl Agent {
         self
     }
 
+    /// Turn the goal judge on or off: whether a goal the model marks
+    /// complete is first checked against the conversation.
+    #[must_use]
+    pub fn with_goal_judge(mut self, enabled: bool) -> Self {
+        self.tool_ctx.goal_judge = enabled;
+        self
+    }
+
     /// Bound how long each `agent_swarm` member may run; `None` removes the
     /// bound. A member past it is cancelled and reports `timed_out`.
     #[must_use]
@@ -1150,6 +1158,7 @@ impl Agent {
         agent.tool_ctx.compaction_max_attempts = parent.compaction_max_attempts;
         agent.tool_ctx.readable_paths = parent.readable_paths.clone();
         agent.tool_ctx.repeat_breaker = parent.repeat_breaker;
+        agent.tool_ctx.goal_judge = parent.goal_judge;
         agent.tool_ctx.swarm_timeout = parent.swarm_timeout;
         agent.tool_ctx.swarm_max_concurrency = parent.swarm_max_concurrency;
         agent.tool_ctx.dangerous_command_guard = parent.dangerous_command_guard;
@@ -1164,7 +1173,7 @@ impl Agent {
         // the depth to tell a sub-agent at run time that ending its turn is
         // its hand-off; no tool is re-registered with a different description.
         agent.tool_ctx.depth = parent.depth + 1;
-        agent.tool_ctx.subagent_usage = Arc::clone(&parent.subagent_usage);
+        agent.tool_ctx.unreported_usage = Arc::clone(&parent.unreported_usage);
         agent.tool_ctx.usage_ledger = Arc::clone(&parent.usage_ledger);
         agent.tool_ctx.diagnostics_tool = parent.diagnostics_tool.clone();
         agent.tool_ctx.subagent_tool_events = parent.subagent_tool_events.clone();

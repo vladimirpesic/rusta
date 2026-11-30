@@ -105,10 +105,10 @@ Output piped to a file or another program stays byte-exact.
 
 A sub-agent's calls are `tool_call` and `tool_result` events too, each with the
 sub-agent's `agent_id`. `usage` sums the tokens of every model step the prompt
-took, its sub-agents' steps included (a background sub-agent's count in the
-prompt during which it spent them); it is the same total a goal's token budget
-counts, and it reports cache reads and writes as `input_cache_read` and
-`input_cache_creation`.
+took, its sub-agents' steps and the goal judge's checks included (a background
+sub-agent's count in the prompt during which it spent them); it is the same
+total a goal's token budget counts, and it reports cache reads and writes as
+`input_cache_read` and `input_cache_creation`.
 
 An `approval_request` is answered with one line on stdin: `y` allow once, `a`
 allow for the session, `n` deny, `s` deny for the session, `c` cancel (what a
@@ -277,9 +277,10 @@ A title set with `/title`, or a fork's `fork of …`, is never replaced.
 ## Usage and cost
 
 `/usage` counts every model request of the session since this process opened
-it: the session's own steps, its sub-agents', the handoffs and the summaries
-compaction writes. It shows the input tokens and how many the provider read from
-its prompt cache, the output tokens, and the cost:
+it: the session's own steps, its sub-agents', the handoffs, the summaries
+compaction writes and the goal judge's checks. It shows the input tokens and
+how many the provider read from its prompt cache, the output tokens, and the
+cost:
 
 - **Prices Rusta knows** are the ones published for pay-per-token APIs, on the
   endpoint they are published for: DeepSeek's (`deepseek-flash`,

@@ -45,6 +45,10 @@ pub struct Goal {
     pub budgets: GoalBudgets,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
+    /// How often the goal judge refused to let the model mark the goal
+    /// complete ([`crate::tools::builtin::UpdateGoalTool`]).
+    #[serde(default)]
+    pub completion_refusals: u32,
 }
 
 impl Goal {
@@ -61,6 +65,7 @@ impl Goal {
             budgets: GoalBudgets::default(),
             created_at: now,
             started_at: Some(now),
+            completion_refusals: 0,
         }
     }
 
@@ -166,6 +171,20 @@ impl GoalManager {
             .ok_or("no active goal to update")?;
         self.persist()?;
         Ok(id)
+    }
+
+    /// Count a refusal of the goal judge against the active goal, and return
+    /// how many it has had.
+    pub fn record_completion_refusal(&mut self) -> Result<u32, String> {
+        let refusals = self
+            .active_goal_mut()
+            .map(|goal| {
+                goal.completion_refusals += 1;
+                goal.completion_refusals
+            })
+            .ok_or("no active goal")?;
+        self.persist()?;
+        Ok(refusals)
     }
 
     /// Return the active goal, if any.

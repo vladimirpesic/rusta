@@ -432,6 +432,7 @@ async fn main() -> anyhow::Result<()> {
         .or(config.swarm_max_concurrency);
     agent = agent.with_swarm_max_concurrency(swarm_max_concurrency);
     agent = agent.with_repeat_breaker(cli.repeat_breaker.or(config.repeat_breaker).unwrap_or(true));
+    agent = agent.with_goal_judge(cli.goal_judge.or(config.goal_judge).unwrap_or(true));
     agent = agent.with_dangerous_command_guard(
         cli.dangerous_command_guard
             .or(config.dangerous_command_guard)

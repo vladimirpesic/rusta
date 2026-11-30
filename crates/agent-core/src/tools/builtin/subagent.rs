@@ -180,7 +180,7 @@ pub(crate) fn spawn_fork(
 }
 
 /// The tool table the caller's step offers: what its last request declared.
-fn caller_tool_table(ctx: &ExecutableToolContext) -> Vec<lm_bridge::tool::Tool> {
+pub(crate) fn caller_tool_table(ctx: &ExecutableToolContext) -> Vec<lm_bridge::tool::Tool> {
     let Some(registry) = &ctx.tool_registry else {
         return Vec::new();
     };

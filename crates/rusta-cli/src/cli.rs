@@ -276,6 +276,20 @@ pub struct Cli {
     )]
     pub repeat_breaker: Option<bool>,
 
+    /// The goal judge: a goal the model marks complete is first checked by
+    /// the model against the conversation, and work goes on when something is
+    /// not done or not verified. On by default; `--goal-judge=false` (or
+    /// `RUSTA_GOAL_JUDGE=0`) turns it off.
+    #[arg(
+        long,
+        env = "RUSTA_GOAL_JUDGE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub goal_judge: Option<bool>,
+
     /// Check each file `write_file` or `edit_file` changes with Devscriptor's
     /// language servers, and give the agent its errors with the call's result.
     /// On by default where Devscriptor is configured;
