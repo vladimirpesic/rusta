@@ -149,8 +149,8 @@ max_tokens = 8192
 temperature = 0.6
 top_p = 0.95
 thinking = true
-# Preserved Thinking (see docs/providers.md). Kimi enables it by default when
-# `thinking` is on. GLM defers to the endpoint.
+# Preserved Thinking (see docs/providers.md). On by default for Kimi and GLM
+# whenever the model thinks; false turns it off.
 thinking_keep = false
 # How long Kimi's platform keeps a written prompt-cache entry, for its K3 series:
 # "5m" or "1h". Unset: "1h" in an interactive session, "5m" in a headless run.

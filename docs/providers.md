@@ -445,7 +445,7 @@ differently, and Rusta translates:
 | Enabled | `"all"` | `false` |
 | Disabled | field omitted | `true` |
 | Sent to | `kimi-for-coding*`, the Kimi Code `k` ids, and `kimi-k2.6` and newer | every thinking model |
-| Default when unset | on, whenever `thinking` is on | the endpoint decides |
+| Default when unset | on, whenever `thinking` is on | on, whenever the model thinks |
 
 - **Kimi.** The `kimi-for-coding` aliases accept `keep: "all"`, so they
   preserve reasoning by default, as the `k` ids and `kimi-k2.6` and newer do.
@@ -453,9 +453,10 @@ differently, and Rusta translates:
   `thinking` object, so nothing is sent to it. Any other unversioned Kimi alias
   is left alone by default, since Moonshot rejects a property its schema does
   not declare; ask for it explicitly to send it anyway.
-- **GLM.** Z.AI's Coding Plan endpoint — Rusta's default GLM base URL —
-  preserves reasoning by default; the standard API endpoint does not. Leaving
-  `thinking_keep` unset lets the endpoint's default stand.
+- **GLM.** Rusta asks for it on every endpoint, as Z.AI recommends for coding
+  agents: the model works on from its own reasoning, and the prompt cache serves
+  more of each request. Without it, the standard API endpoint would clear the
+  reasoning of earlier turns for the models before GLM-5.4.
 - **DeepSeek** needs prior `reasoning_content` echoed back on every request that
   carries tools, so it is always replayed there.
 

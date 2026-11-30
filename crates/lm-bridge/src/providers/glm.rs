@@ -313,16 +313,16 @@ impl GlmChatProvider {
             let mut thinking = json!({"type": "enabled"});
             // Preserved Thinking. Z.AI spells this `clear_thinking`, and the
             // polarity is inverted: `true` wipes the reasoning_content of prior
-            // assistant turns, `false` keeps it. Omitting the field takes the
-            // endpoint's default — the Coding Plan endpoint preserves, the
-            // standard API endpoint clears — which is why `None` sends nothing.
+            // assistant turns, `false` keeps it. Kept unless asked otherwise, on
+            // every endpoint: Z.AI recommends it for coding agents, it raises
+            // the prompt cache's hits, and GLM-5.4 keeps it by default — while
+            // the standard API endpoint would clear it for the models before.
             //
             // Preserving only works because `openai_common` replays each
             // `ContentPart::Think` back as the assistant message's
             // `reasoning_content`, exactly as z.ai requires.
-            if let Some(keep) = options.thinking_keep {
-                thinking["clear_thinking"] = json!(!keep);
-            }
+            let keep = options.thinking_keep.unwrap_or(true);
+            thinking["clear_thinking"] = json!(!keep);
             extra["thinking"] = thinking;
         } else if Self::supports_thinking(model) {
             // `thinking.type` defaults to "enabled" server-side, so a thinking
@@ -878,26 +878,25 @@ mod tests {
         assert_eq!(GlmChatProvider::context_window_for("glm-5.0"), 128_000);
     }
 
-    /// Rusta must not decide Preserved Thinking for GLM. When nobody asks,
-    /// `clear_thinking` is omitted and the *endpoint* decides: the Coding Plan
-    /// endpoint preserves reasoning, the standard API endpoint clears it.
+    /// When nobody asks, GLM keeps its reasoning on every endpoint: the
+    /// standard API endpoint would otherwise clear it for the models before
+    /// GLM-5.4, which Z.AI advises against for coding agents.
     #[test]
-    fn preserved_thinking_is_left_to_the_endpoint_default_for_glm() {
+    fn preserved_thinking_is_on_by_default_for_glm() {
         let options = GenerateOptions {
             thinking: Some(ThinkingConfig::Enabled),
             thinking_keep: None,
             ..Default::default()
         };
-        let extra = GlmChatProvider::build_extra_body(&options, "glm-5.2", None, false);
-        assert_eq!(extra["thinking"]["type"], json!("enabled"));
-        assert!(
-            extra["thinking"].get("clear_thinking").is_none(),
-            "GLM must not inherit the Kimi Preserved Thinking default"
-        );
-        assert!(extra["thinking"].get("keep").is_none());
+        for model in ["glm-5.2", "glm-5.3", "glm-5.4", "glm-4.7"] {
+            let extra = GlmChatProvider::build_extra_body(&options, model, None, false);
+            assert_eq!(extra["thinking"]["type"], json!("enabled"), "{model}");
+            assert_eq!(extra["thinking"]["clear_thinking"], json!(false), "{model}");
+            assert!(extra["thinking"].get("keep").is_none(), "{model}");
+        }
     }
 
-    /// ...and an explicit request still turns it on for GLM.
+    /// ...and an explicit request is honoured either way.
     #[test]
     fn glm_still_honours_an_explicit_thinking_keep() {
         let options = GenerateOptions {
@@ -1162,7 +1161,10 @@ mod tests {
             ..Default::default()
         };
         let extra = GlmChatProvider::build_extra_body(&off, model, None, false);
-        assert_eq!(extra["thinking"], json!({"type": "enabled"}));
+        assert_eq!(
+            extra["thinking"],
+            json!({"type": "enabled", "clear_thinking": false})
+        );
         assert_eq!(extra["reasoning_effort"], json!("low"));
     }
 
