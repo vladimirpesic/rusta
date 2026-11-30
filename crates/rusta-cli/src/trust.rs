@@ -957,9 +957,16 @@ fn list(output: &mut dyn Write, layer: &ProjectLayer) {
     }
 }
 
-/// `rusta trust`: review this folder's settings that need trust and trust
-/// it for them, forget it (`revoke`), or list the trusted folders.
-pub fn run(explicit: Option<&Path>, revoke: bool, list_all: bool, yes: bool) -> anyhow::Result<()> {
+/// `rusta trust`: review the settings of `dir`'s `.rusta.toml` (the session's
+/// directory, `--cwd`) that need trust and trust the folder for them, forget
+/// it (`revoke`), or list the trusted folders.
+pub fn run(
+    dir: &Path,
+    explicit: Option<&Path>,
+    revoke: bool,
+    list_all: bool,
+    yes: bool,
+) -> anyhow::Result<()> {
     let store_path = TrustStore::default_path()
         .context("there is no data directory to remember trusted folders in")?;
     let mut store = TrustStore::open(store_path);
@@ -981,7 +988,8 @@ pub fn run(explicit: Option<&Path>, revoke: bool, list_all: bool, yes: bool) -> 
     }
 
     // The folder `.rusta.toml` is read from.
-    let root = std::fs::canonicalize(".").context("failed to resolve the current directory")?;
+    let root = std::fs::canonicalize(dir)
+        .with_context(|| format!("failed to resolve {}", dir.display()))?;
     let root_shown = shown(&root.to_string_lossy());
     if revoke {
         if store.revoke(&root)? {
@@ -992,7 +1000,7 @@ pub fn run(explicit: Option<&Path>, revoke: bool, list_all: bool, yes: bool) -> 
         return Ok(());
     }
 
-    let mut sources = Config::default_sources();
+    let mut sources = Config::default_sources(&root);
     if let Some(path) = explicit {
         sources.push((Source::Explicit, path.to_path_buf()));
     }

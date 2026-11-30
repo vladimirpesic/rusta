@@ -152,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
     // Trust is managed from the project config as written, before any of it
     // is applied.
     if let Some(cli::Commands::Trust { revoke, list, yes }) = &cli.command {
-        return trust::run(cli.config.as_deref(), *revoke, *list, *yes);
+        return trust::run(&cli.cwd, cli.config.as_deref(), *revoke, *list, *yes);
     }
 
     let mut trust_gate = trust::Gate::new(

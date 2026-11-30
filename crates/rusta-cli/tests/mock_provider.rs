@@ -516,6 +516,49 @@ async fn tools_run_in_the_given_cwd() {
     assert!(!started_in.path().join("where.txt").exists());
 }
 
+/// The project's `.rusta.toml` is read from `--cwd`, the session's directory,
+/// not from the directory Rusta was started in.
+#[tokio::test]
+async fn the_project_config_comes_from_the_given_cwd() {
+    let server = mock_endpoint("done").await;
+    let home = tempfile::tempdir().unwrap();
+    let started_in = tempfile::tempdir().unwrap();
+    let session = tempfile::tempdir().unwrap();
+    std::fs::write(
+        started_in.path().join(".rusta.toml"),
+        "model = \"from-the-start-dir\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        session.path().join(".rusta.toml"),
+        "model = \"from-the-session-dir\"\n",
+    )
+    .unwrap();
+    let base_url = server.uri();
+    let output = run_rusta(
+        home.path(),
+        started_in.path(),
+        &[
+            "--provider",
+            "kimi",
+            "--base-url",
+            &base_url,
+            "--cwd",
+            session.path().to_str().unwrap(),
+            "-p",
+            "hi",
+        ],
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = chat_requests(&server).await;
+    assert_eq!(requests[0]["model"], "from-the-session-dir", "{requests:?}");
+}
+
 /// A `--cwd` that is not a directory stops Rusta before it starts.
 #[tokio::test]
 async fn a_cwd_that_is_no_directory_is_refused() {

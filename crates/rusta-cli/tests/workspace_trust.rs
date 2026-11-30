@@ -128,8 +128,14 @@ async fn a_repository_cannot_start_its_mcp_servers_until_trusted() {
 
     // `doctor` does not start it either, and says why.
     let output = rusta(home.path(), repo.path(), &[], &["doctor"]).await;
+    let project_file = std::fs::canonicalize(repo.path())
+        .unwrap()
+        .join(".rusta.toml");
     assert!(
-        stdout(&output).contains("warn   trust: .rusta.toml: 1 setting left out"),
+        stdout(&output).contains(&format!(
+            "warn   trust: {}: 1 setting left out",
+            project_file.display()
+        )),
         "{}",
         stdout(&output)
     );

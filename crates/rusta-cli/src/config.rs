@@ -14,7 +14,7 @@ pub const PROJECT_FILE: &str = ".rusta.toml";
 pub enum Source {
     /// The user's own config (`~/.config/rusta/config.toml` on Linux).
     User,
-    /// [`PROJECT_FILE`] in the current directory. It comes with the
+    /// [`PROJECT_FILE`] in the session's directory. It comes with the
     /// repository, so workspace trust decides what of it applies
     /// ([`crate::trust`]).
     Project,
@@ -542,16 +542,16 @@ impl Config {
     ///
     /// 1. The platform config directory (`~/.config/rusta/config.toml` on
     ///    Linux) — user-wide defaults, where `rusta init` stores credentials.
-    /// 2. `.rusta.toml` in the current directory — project settings, which
-    ///    override the user config key by key, as far as workspace trust
-    ///    allows.
+    /// 2. `.rusta.toml` in `project_dir`, the session's directory (`--cwd`) —
+    ///    project settings, which override the user config key by key, as far
+    ///    as workspace trust allows.
     /// 3. `RUSTA_CONFIG` — an explicit choice for this invocation, so it wins.
-    pub fn default_sources() -> Vec<(Source, PathBuf)> {
+    pub fn default_sources(project_dir: &Path) -> Vec<(Source, PathBuf)> {
         let mut sources = Vec::new();
         if let Some(config_dir) = agent_core::user_dirs::config_dir() {
             sources.push((Source::User, config_dir.join("rusta").join("config.toml")));
         }
-        sources.push((Source::Project, PathBuf::from(PROJECT_FILE)));
+        sources.push((Source::Project, project_dir.join(PROJECT_FILE)));
         if let Ok(env_path) = std::env::var("RUSTA_CONFIG") {
             sources.push((Source::Explicit, PathBuf::from(env_path)));
         }

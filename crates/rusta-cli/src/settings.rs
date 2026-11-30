@@ -12,7 +12,7 @@ pub(crate) fn load_config(cli: &Cli, gate: &mut trust::Gate) -> config::Config {
     // Sources are layered lowest-precedence first, so an explicit `--config`
     // is appended last: naming a file on the command line is the strongest
     // statement about which settings this invocation should use.
-    let mut sources = config::Config::default_sources();
+    let mut sources = config::Config::default_sources(&cli.cwd);
     if let Some(path) = &cli.config {
         sources.push((config::Source::Explicit, path.clone()));
     }
