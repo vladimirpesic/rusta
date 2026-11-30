@@ -1,7 +1,6 @@
 use std::io;
 use std::sync::Arc;
 
-use agent_core::tools::builtin::KimiWebSearchTool;
 use agent_core::{Agent, Llm, PermissionMode};
 use approval::StdinApprovalHook;
 use headless::run_headless;
@@ -15,7 +14,6 @@ use clap_complete::generate;
 use cli::Cli;
 use lm_bridge::providers::deepseek_catalog::DeepseekModelInfo;
 use lm_bridge::providers::kimi_catalog::KimiModelInfo;
-use lm_bridge::tool::Tool;
 use mcp_client::manager::{McpConnectionManager, McpEvent, McpStatus};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -325,7 +323,6 @@ async fn main() -> anyhow::Result<()> {
         "deepseek" => refresh_catalog::<DeepseekModelInfo>(&cli, "deepseek"),
         _ => {}
     }
-    let builtin_tools = provider.builtin_tools();
     let prices = pricing::Prices::for_session(&cli, provider.name(), &config.prices);
     let llm_options = commands::LlmOptions::from_cli(&cli);
     let llm = Arc::new(llm_options.build_llm(provider));
@@ -414,7 +411,6 @@ async fn main() -> anyhow::Result<()> {
             .or(config.compaction_max_attempts)
             .unwrap_or(0),
     );
-    register_builtin_tools(&mut agent, &builtin_tools);
     for path in &cli.allowed_paths {
         agent = agent.with_allowed_path(path.clone());
     }
@@ -821,27 +817,6 @@ async fn record_session_activity(ctx: &commands::CommandContext, title: Option<S
             cwd: std::fs::canonicalize(&ctx.cli.cwd).unwrap_or_else(|_| ctx.cli.cwd.clone()),
         })
         .await;
-}
-
-/// Every provider-supplied builtin Rusta knows how to execute.
-///
-/// These are *server-side* tools, and each vendor only accepts its own: Moonshot
-/// takes `$web_search` as a `builtin_function`, a form Z.AI rejects outright with
-/// `tools[N].type: type is illegal`. So the set is not additive — it must be
-/// replaced wholesale whenever the provider changes, or a `/provider` switch
-/// leaves the old vendor's tool in the list and every later request 400s.
-const PROVIDER_BUILTIN_TOOLS: &[&str] = &["$web_search"];
-
-/// Make `agent`'s builtin tools exactly the ones `builtins` names.
-fn register_builtin_tools(agent: &mut Agent, builtins: &[Tool]) {
-    for name in PROVIDER_BUILTIN_TOOLS {
-        agent.unregister_tool(name);
-    }
-    for tool in builtins {
-        if tool.name == "$web_search" {
-            agent.register_tool(Arc::new(KimiWebSearchTool::new()));
-        }
-    }
 }
 
 /// How tool results are bounded for this run: the configured budget, and a

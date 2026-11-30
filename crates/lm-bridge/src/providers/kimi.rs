@@ -322,9 +322,6 @@ impl KimiChatProvider {
         tools
             .iter()
             .map(|t| {
-                if t.is_builtin_function() {
-                    return Ok(t.clone());
-                }
                 let normalized = normalize_kimi_tool_schema(&t.parameters)?;
                 Ok(Tool {
                     name: t.name.clone(),
@@ -638,21 +635,6 @@ impl ChatProvider for KimiChatProvider {
                 supports_vision: model.image_in,
             })
             .collect()
-    }
-
-    fn builtin_tools(&self) -> Vec<Tool> {
-        vec![Tool::new(
-            "$web_search",
-            "Search the web: the Kimi Coding Plan's search service, or a configured search URL template (RUSTA_SEARCH_URL / search_url), which takes precedence.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Search query" },
-                    "timeout": { "type": "integer", "description": "Timeout in seconds (default 30)" }
-                },
-                "required": ["query"]
-            }),
-        )]
     }
 
     async fn generate(
@@ -1688,53 +1670,6 @@ mod tests {
             KimiChatProvider::context_window_for("kimi-foo-1m"),
             1_048_576
         );
-    }
-
-    #[tokio::test]
-    async fn test_generate_serializes_builtin_web_search() {
-        use std::time::Duration;
-
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let response = json!({
-            "id": "chatcmpl-test",
-            "choices": [{
-                "message": { "role": "assistant", "content": "hi" },
-                "finish_reason": "stop"
-            }],
-            "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
-        });
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(response))
-            .mount(&server)
-            .await;
-
-        let provider = KimiChatProvider::new(
-            "kimi-k2.6",
-            Some("sk-test".to_string()),
-            server.uri(),
-            HttpTimeouts::idle(Duration::from_secs(5)),
-        )
-        .unwrap();
-
-        let builtins = provider.builtin_tools();
-        let _ = provider
-            .generate(None, &builtins, &[], GenerateOptions::default())
-            .await
-            .unwrap();
-
-        let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 1);
-        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        let tools = body["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["type"], json!("builtin_function"));
-        assert_eq!(tools[0]["function"]["name"], json!("$web_search"));
-        assert!(tools[0]["function"].get("description").is_none());
-        assert!(tools[0]["function"].get("parameters").is_none());
     }
 
     /// A model that takes tools mid-conversation gets them on the system

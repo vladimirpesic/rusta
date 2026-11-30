@@ -224,19 +224,6 @@ pub struct OpenAiChoice {
 impl OpenAiTool {
     #[must_use]
     pub fn from_tool(tool: &Tool) -> Self {
-        if tool.is_builtin_function() {
-            // Moonshot Kimi builtin functions (e.g. `$web_search`) must be sent with
-            // type `builtin_function` and no description/parameters.
-            return Self {
-                r#type: "builtin_function".to_string(),
-                function: OpenAiFunction {
-                    name: tool.name.clone(),
-                    description: None,
-                    parameters: None,
-                },
-            };
-        }
-
         Self {
             r#type: "function".to_string(),
             function: OpenAiFunction {
@@ -306,6 +293,19 @@ pub fn messages_to_openai(
 const MEDIA_DROPPED_IMAGE: &str = "[image omitted: the current model does not support image input]";
 const MEDIA_DROPPED_AUDIO: &str = "[audio omitted: the current model does not support audio input]";
 const MEDIA_DROPPED_VIDEO: &str = "[video omitted: the current model does not support video input]";
+
+/// The name a tool call goes out under. A call to a provider's built-in
+/// function, which sessions recorded while Kimi still offered `$web_search`,
+/// goes out as a plain call to `web_search`, Rusta's own search tool: Kimi
+/// Code now refuses a `builtin_function` anywhere in a request
+/// ("builtin_function $web_search is no longer supported"), and this way
+/// such a session resumes on every provider.
+fn wire_tool_name(call: &crate::message::ToolCall) -> String {
+    match call.kind {
+        ToolCallKind::BuiltinFunction => call.name.trim_start_matches('$').to_string(),
+        ToolCallKind::Function => call.name.clone(),
+    }
+}
 
 fn message_to_openai(msg: &Message, supports_media: bool) -> OpenAiMessage {
     let role = match msg.role {
@@ -402,12 +402,9 @@ fn message_to_openai(msg: &Message, supports_media: bool) -> OpenAiMessage {
                 .iter()
                 .map(|t| OpenAiToolCall {
                     id: t.id.clone(),
-                    r#type: match t.kind {
-                        ToolCallKind::BuiltinFunction => "builtin_function".to_string(),
-                        ToolCallKind::Function => "function".to_string(),
-                    },
+                    r#type: "function".to_string(),
                     function: OpenAiToolCallFunction {
-                        name: t.name.clone(),
+                        name: wire_tool_name(t),
                         arguments: t.arguments.clone().unwrap_or_default(),
                     },
                 })
@@ -910,14 +907,22 @@ mod tests {
         );
     }
 
+    /// A session recorded while Kimi still ran `$web_search` itself resumes on
+    /// any provider: the call goes out as one to Rusta's `web_search`.
     #[test]
-    fn test_openai_tool_from_builtin_function() {
-        let tool = Tool::new("$web_search", "Search the web", serde_json::json!({}));
-        let openai = OpenAiTool::from_tool(&tool);
-        assert_eq!(openai.r#type, "builtin_function");
-        assert_eq!(openai.function.name, "$web_search");
-        assert!(openai.function.description.is_none());
-        assert!(openai.function.parameters.is_none());
+    fn a_recorded_builtin_call_goes_out_as_a_function_call() {
+        let mut call = crate::message::ToolCall::new("call_1", "$web_search")
+            .with_arguments(r#"{"query":"rust"}"#);
+        call.kind = ToolCallKind::BuiltinFunction;
+        let wire = wire_of(&Message::assistant_tool_calls(vec![call]));
+        assert_eq!(
+            wire["tool_calls"],
+            serde_json::json!([{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": r#"{"query":"rust"}"#}
+            }])
+        );
     }
 
     #[test]

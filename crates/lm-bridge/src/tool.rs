@@ -40,9 +40,4 @@ impl Tool {
         }
         self
     }
-
-    /// Returns true if this is a Moonshot builtin function (e.g. `$web_search`).
-    pub fn is_builtin_function(&self) -> bool {
-        self.name.starts_with('$')
-    }
 }

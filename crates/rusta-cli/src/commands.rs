@@ -764,12 +764,6 @@ async fn switch_model_provider(
     // session's settings name the new provider.
     let prices = crate::pricing::Prices::for_session(&ctx.cli, &provider_label, &ctx.config.prices);
 
-    // Server-side tools belong to the vendor that serves them, so the set has to
-    // change with the provider. Leaving Moonshot's `$web_search` registered after
-    // a switch to GLM makes Z.AI reject *every* later request with
-    // `tools[N].type: type is illegal` — the session is dead until you restart.
-    let builtins = new_provider.builtin_tools();
-
     ctx.llm = Arc::new(ctx.llm_options.build_llm(new_provider));
     ctx.cli.provider = Some(provider_label.clone());
     ctx.cli.model = Some(model_label.clone());
@@ -778,7 +772,6 @@ async fn switch_model_provider(
         let mut agent = ctx.agent.lock().await;
         agent.set_llm(ctx.llm.clone());
         agent.set_context_budget(window);
-        crate::register_builtin_tools(&mut agent, &builtins);
         agent.set_pricer(Some(Arc::new(prices)));
     }
 

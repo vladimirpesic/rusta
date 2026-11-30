@@ -114,7 +114,9 @@ impl ToolCall {
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallKind {
     Function,
-    /// Moonshot native builtin function (e.g. `$web_search`).
+    /// A provider-run built-in function, such as Moonshot's retired
+    /// `$web_search`. Rusta declares none; the kind is kept so sessions that
+    /// recorded one still load, and goes out as a plain function call.
     BuiltinFunction,
 }
 

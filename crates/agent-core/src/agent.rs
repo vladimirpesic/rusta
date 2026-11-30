@@ -1138,11 +1138,6 @@ impl Agent {
             .unwrap_or(DEFAULT_CHILD_CONTEXT_TOKENS);
         let mut agent = Agent::new_with_budget(parent.cwd.clone(), system_prompt, budget)
             .with_permission_mode(parent.permission_mode);
-        // Provider built-ins (`$web_search` on Kimi) are the provider's own
-        // server-side tools; the session registers them on its agent only, so
-        // they are copied here — a fork and a profile sub-agent alike must
-        // offer them or their prefix diverges from the session's.
-        agent.adopt_provider_builtins(parent);
         agent.tool_ctx.allowed_paths = parent.allowed_paths.clone();
         agent.tool_ctx.user_interaction = parent.user_interaction.clone();
         agent.tool_ctx.search_url = parent.search_url.clone();
@@ -1250,47 +1245,10 @@ impl Agent {
         }
     }
 
-    /// Give this sub-agent the provider built-ins of the agent whose context
-    /// is `parent`: server-side tools the provider executes (`$web_search` on
-    /// Kimi), which the session registers on its own agent only. Copied in the
-    /// caller's order and deferred where they are deferred there; what is
-    /// already registered keeps its place.
-    pub(crate) fn adopt_provider_builtins(&mut self, parent: &ExecutableToolContext) {
-        let Some(source) = &parent.tool_registry else {
-            return;
-        };
-        let builtins: Vec<(Arc<dyn crate::agent_loop::types::ExecutableTool>, bool)> = {
-            let reg = source.lock_or_recover();
-            reg.all()
-                .iter()
-                .filter(|tool| tool.tool_definition().is_builtin_function())
-                .map(|tool| {
-                    let dynamic = reg.is_dynamic(&tool.tool_definition().name);
-                    (Arc::clone(tool), dynamic)
-                })
-                .collect()
-        };
-        if builtins.is_empty() {
-            return;
-        }
-        let mut reg = self.registry.lock_or_recover();
-        for (tool, dynamic) in builtins {
-            if reg.get(&tool.tool_definition().name).is_some() {
-                continue;
-            }
-            if dynamic {
-                reg.register_dynamic(tool);
-            } else {
-                reg.register(tool);
-            }
-        }
-    }
-
     /// Rebuild this fork's tool table as a copy of its caller's: every tool in
     /// the caller's order, the same definitions, deferred where the caller
     /// defers it. The fork's first request then carries the same `tools` prefix
     /// as its caller's and hits the caller's prompt cache. Includes the
-    /// provider built-ins [`Self::adopt_provider_builtins`] copies and the
     /// session's MCP tools, so it replaces `adopt_mcp_tools`.
     ///
     /// A tool that holds its agent's own state is re-bound to this agent's
@@ -1997,9 +1955,7 @@ impl Agent {
         self.registry.lock_or_recover().unregister(name)
     }
 
-    /// Restrict the tool registry to only the named tools. Provider built-ins
-    /// (`$web_search` on Kimi) are never removed: they are the provider's own
-    /// server-side tools, not tools the profile gates.
+    /// Restrict the tool registry to only the named tools.
     pub(crate) fn restrict_tools(&mut self, allowed: &std::collections::HashSet<String>) {
         let to_remove: Vec<String> = {
             let reg = self.registry.lock_or_recover();
@@ -2007,10 +1963,6 @@ impl Agent {
                 .iter()
                 .map(|t| t.name.clone())
                 .filter(|n| !allowed.contains(n))
-                .filter(|n| {
-                    reg.get(n)
-                        .is_some_and(|tool| !tool.tool_definition().is_builtin_function())
-                })
                 .collect()
         };
         for name in to_remove {
@@ -2019,8 +1971,7 @@ impl Agent {
     }
 
     /// Remove `denied` from the tool table however long the table is: the
-    /// "everything except …" half of a profile's tool set. Provider built-ins
-    /// are never cut (same rule as [`Agent::restrict_tools`]).
+    /// "everything except …" half of a profile's tool set.
     pub(crate) fn remove_tools(&mut self, denied: &std::collections::HashSet<String>) {
         let to_remove: Vec<String> = {
             let reg = self.registry.lock_or_recover();
@@ -2028,10 +1979,6 @@ impl Agent {
                 .iter()
                 .map(|t| t.name.clone())
                 .filter(|n| denied.contains(n))
-                .filter(|n| {
-                    reg.get(n)
-                        .is_some_and(|tool| !tool.tool_definition().is_builtin_function())
-                })
                 .collect()
         };
         for name in to_remove {
@@ -5225,7 +5172,7 @@ mod tests {
     /// Drives one `agent` fork to completion and returns the (system, tools
     /// JSON) of every model request in order: the caller's, the fork's first,
     /// the caller's next.
-    async fn fork_prefix_requests(kimi: bool) -> Vec<(String, serde_json::Value)> {
+    async fn fork_prefix_requests() -> Vec<(String, serde_json::Value)> {
         let temp = tempfile::tempdir().unwrap();
         let llm = ScriptedLlm::new(vec![
             StepResult {
@@ -5259,10 +5206,6 @@ mod tests {
         parent.tool_ctx.background = Arc::new(crate::background::BackgroundManager::with_data_dir(
             temp.path().to_path_buf(),
         ));
-        if kimi {
-            // What `register_builtin_tools` puts on the main agent on Kimi.
-            parent.register_tool(Arc::new(KimiWebSearchTool::new()));
-        }
         parent
             .prompt(&*llm, "start", &CancellationToken::new())
             .await
@@ -5277,50 +5220,16 @@ mod tests {
     }
 
     /// A fork's first request repeats its caller's request prefix so it hits
-    /// the prompt cache. On Kimi the session registers the
-    /// `$web_search` provider builtin on the main agent only; the fork must
-    /// receive it too, or its `tools` table diverges.
+    /// the prompt cache.
     #[tokio::test]
-    async fn a_forks_first_request_repeats_its_callers_prefix_on_kimi() {
-        let requests = fork_prefix_requests(true).await;
-        let has_web_search = requests[0]
-            .1
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "$web_search");
-        assert!(
-            has_web_search,
-            "the caller offers $web_search: {:?}",
-            requests[0].1
-        );
-        assert_eq!(requests[1].0, requests[0].0, "same system message");
-        assert_eq!(requests[1].1, requests[0].1, "same tools JSON");
-    }
-
-    /// GLM takes no provider built-ins (Z.AI rejects the form); the fork's
-    /// prefix must match its caller's exactly all the same.
-    #[tokio::test]
-    async fn a_forks_first_request_repeats_its_callers_prefix_on_glm() {
-        let requests = fork_prefix_requests(false).await;
-        let has_web_search = requests[0]
-            .1
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "$web_search");
-        assert!(
-            !has_web_search,
-            "GLM has no $web_search: {:?}",
-            requests[0].1
-        );
+    async fn a_forks_first_request_repeats_its_callers_prefix() {
+        let requests = fork_prefix_requests().await;
         assert_eq!(requests[1].0, requests[0].0, "same system message");
         assert_eq!(requests[1].1, requests[0].1, "same tools JSON");
     }
 
     /// A fork's tool table is its caller's, in the caller's order, deferred
-    /// where the caller defers — including the session's MCP tools and the
-    /// `$web_search` provider builtin.
+    /// where the caller defers — including the session's MCP tools.
     #[test]
     fn a_forks_tool_table_copies_its_callers() {
         use crate::tools::builtin::subagent::fork_agent;
@@ -5333,7 +5242,6 @@ mod tests {
         };
         let temp = tempfile::tempdir().unwrap();
         let mut parent = Agent::new(temp.path().to_path_buf(), "sys");
-        parent.register_tool(Arc::new(KimiWebSearchTool::new()));
         parent.register_dynamic_tool(tool("mcp__code__search", ""));
         parent.register_tool(tool("mcp__small__ping", ""));
         let caller_order: Vec<String> = parent
@@ -5348,7 +5256,6 @@ mod tests {
         let reg = fork.registry.lock().unwrap();
         let fork_order: Vec<String> = reg.definitions().iter().map(|t| t.name.clone()).collect();
         assert_eq!(fork_order, caller_order, "same tools in the caller's order");
-        assert!(reg.get("$web_search").is_some());
         assert!(reg.is_dynamic("mcp__code__search"));
         assert!(!reg.is_dynamic("mcp__small__ping"));
         // `select_tools` runs against the fork's own registry, not the caller's.
@@ -5537,7 +5444,11 @@ mod tests {
         let mut agent =
             Agent::new(temp.path().to_path_buf(), "sys").with_skill_registry(greet_skill());
         // As at startup, more tools come after `skill`.
-        agent.register_tool(Arc::new(crate::tools::builtin::KimiWebSearchTool::new()));
+        agent.register_tool(Arc::new(Loadable(Tool::new(
+            "mcp__code__search",
+            "",
+            serde_json::json!({"type": "object"}),
+        ))));
         let order = |agent: &Agent| -> Vec<String> {
             let registry = agent.registry.lock().unwrap();
             registry
@@ -5775,31 +5686,6 @@ mod tests {
             );
             assert!(!notified(&mut agent).await, "{name} is never told");
         }
-    }
-
-    /// Profile sub-agents get the provider built-ins too, and a profile's
-    /// `allowed_tools` cut never removes them: they are the provider's own
-    /// server-side tools, not tools the profile gates.
-    #[test]
-    fn profile_subagents_keep_the_provider_builtins() {
-        use crate::tools::builtin::subagent::spawn_with_profile;
-        let temp = tempfile::tempdir().unwrap();
-        let mut parent = Agent::new(temp.path().to_path_buf(), "sys");
-        parent.register_tool(Arc::new(KimiWebSearchTool::new()));
-        let profiles = ProfileRegistry::with_builtin_profiles();
-        let ctx = parent.tool_ctx.clone();
-
-        // explore's allow list does not name the provider's built-in, yet it
-        // survives the cut.
-        let explore = spawn_with_profile(&ctx, &profiles.resolve("explore").unwrap(), None);
-        assert!(
-            explore
-                .registry
-                .lock()
-                .unwrap()
-                .get("$web_search")
-                .is_some()
-        );
     }
 
     /// The built-in profiles' tool lists reach the sub-agent's registry:

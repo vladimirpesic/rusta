@@ -215,8 +215,8 @@ A run that cannot read the rules confirms nothing.
 ### Kimi Code services
 
 On the Coding Plan, Rusta also uses the plan's own services with the same key:
-`/search` and `/fetch` back the `web_search`, `$web_search` and `web_reader`
-tools (see [Tools](tools.md#web-tools)), `/tools` writes session titles, and
+`/search` and `/fetch` back the `web_search` and `web_reader` tools (see
+[Tools](tools.md#web-tools)), `/tools` writes session titles, and
 `/files` takes images and video by reference: a file is uploaded once, referenced
 as `ms://<id>` afterwards, and uploaded again if Kimi no longer has it.
 

@@ -50,10 +50,6 @@ Four profiles are built in:
   itself stays on the table: nesting is gated by `max_subagent_depth`, not by the
   profile.
 
-The provider's own built-ins go to every sub-agent — on Kimi that is
-`$web_search` — and are never cut by a profile's list: the provider executes
-them server-side.
-
 **Custom profiles** are YAML files in `~/.config/rusta/profiles/` or the
 project's `.rusta/profiles/`:
 

@@ -259,10 +259,4 @@ pub trait ChatProvider: Send + Sync {
         history: &[Message],
         options: GenerateOptions,
     ) -> Result<StreamedMessage, LlmError>;
-
-    /// Optional provider-native builtin tools (e.g. Kimi `$web_search`).
-    /// The CLI/agent can register these alongside regular tools.
-    fn builtin_tools(&self) -> Vec<Tool> {
-        Vec::new()
-    }
 }

@@ -31,8 +31,7 @@ An agent has 26 built-in tools:
 
 `update_goal` and `set_goal_budget` are also registered but stay hidden until a
 goal is active. `web_reader` appears only when the provider has a page reader,
-and `skill` only when a skill registry is loaded. On Kimi, the provider's own
-`$web_search` built-in is offered too, backed by the same search service.
+and `skill` only when a skill registry is loaded.
 
 A tool that cannot work is not offered: the model never sees it, and `/tools`
 does not list it. If the model asks `select_tools` for one, it is told why.
@@ -171,7 +170,7 @@ arrives rather than after reading it all.
 **`web_search`** and **`web_reader`** use the provider's own services when it has
 them:
 
-- **Kimi Coding Plan:** its `/search` for `web_search` and `$web_search`, and its
+- **Kimi Coding Plan:** its `/search` for `web_search`, and its
   `/fetch` for `web_reader`, which returns the page as Markdown. If that fetch
   fails, Rusta fetches the page itself, as `fetch` does.
 - **GLM, pay-per-token:** Z.AI's `/web_search`, with its platform's engine

@@ -28,9 +28,7 @@ pub struct Profile {
     #[serde(default, deserialize_with = "crate::yaml::or_default_values")]
     pub prompt_variables: HashMap<String, String>,
     /// Tool names the subagent is allowed to use. Empty means every tool that
-    /// `denied_tools` does not remove. Provider built-ins (`$web_search` on
-    /// Kimi) are never cut by either list — the provider executes them
-    /// server-side (C4).
+    /// `denied_tools` does not remove.
     #[serde(default, deserialize_with = "crate::yaml::or_default")]
     pub allowed_tools: Vec<String>,
     /// Tool names removed from the subagent's table however long the table
@@ -231,8 +229,7 @@ impl ProfileRegistry {
 
     /// Create a registry pre-populated with the built-in profiles.
     ///
-    /// The tool lists (the provider's own web search is never listed — no
-    /// profile cuts a provider built-in):
+    /// The tool lists:
     ///
     /// | Profile | Tools |
     /// | --- | --- |

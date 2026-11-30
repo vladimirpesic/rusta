@@ -220,7 +220,6 @@ pub(crate) fn apply_config(cli: &mut Cli, config: &config::Config) {
 #[cfg(test)]
 mod tests {
     use super::{Cli, apply_config, resolve_thinking_keep};
-    use crate::PROVIDER_BUILTIN_TOOLS;
     use crate::endpoints::{Billing, Region};
     use crate::provider_defaults;
     use crate::provider_setup::{
@@ -228,52 +227,6 @@ mod tests {
         resolve_api_key, resolve_api_key_with, resolve_base_url, resolve_timeouts,
     };
     use clap::Parser;
-    use lm_bridge::providers::openai_compat::HttpTimeouts;
-    use lm_bridge::providers::{GlmChatProvider, KimiChatProvider};
-
-    /// `register_builtin_tools` clears exactly the names in `PROVIDER_BUILTIN_TOOLS`
-    /// before registering the new provider's. A builtin missing from that list
-    /// would survive a `/provider` switch and be sent to a vendor that does not
-    /// accept it — Moonshot's `$web_search` goes out as a `builtin_function`, and
-    /// Z.AI answers `tools[N].type: type is illegal` to *every* later request.
-    #[test]
-    fn every_provider_builtin_is_listed_for_removal() {
-        let timeout = HttpTimeouts::idle(std::time::Duration::from_secs(1));
-        let providers: Vec<Box<dyn lm_bridge::provider::ChatProvider>> = vec![
-            Box::new(
-                KimiChatProvider::new(
-                    "kimi-for-coding".to_string(),
-                    Some("k".to_string()),
-                    "https://api.kimi.com/coding/v1".to_string(),
-                    timeout,
-                )
-                .unwrap(),
-            ),
-            Box::new(
-                GlmChatProvider::new(
-                    // The default for `--provider glm`, so the test covers what
-                    // a user actually gets.
-                    "glm-5.4".to_string(),
-                    Some("k".to_string()),
-                    "https://api.z.ai/api/coding/paas/v4".to_string(),
-                    timeout,
-                )
-                .unwrap(),
-            ),
-        ];
-
-        for provider in providers {
-            for tool in provider.builtin_tools() {
-                assert!(
-                    PROVIDER_BUILTIN_TOOLS.contains(&tool.name.as_str()),
-                    "{} declares the builtin `{}`, which is not cleared on a provider \
-                     switch — it would leak into the next vendor's request",
-                    provider.name(),
-                    tool.name
-                );
-            }
-        }
-    }
 
     /// A keyless run against a vendor endpoint must be refused *here*, with a
     /// message naming the key — not by the vendor, whose 401 says "Invalid
