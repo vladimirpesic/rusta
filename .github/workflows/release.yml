@@ -163,10 +163,20 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/*.zip
+      # gh uploads the files to a draft, publishes it once all are in, and
+      # deletes the draft if an upload fails. GitHub can keep a file whose
+      # upload still failed (a server error or a dropped connection); gh's own
+      # retry of it is then refused with "already exists", so the whole
+      # release is tried again.
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --verify-tag --title "Rusta ${GITHUB_REF_NAME#v}" \
-            --notes-file ".github/release-notes/$GITHUB_REF_NAME.md"
+          for attempt in 1 2 3; do
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --verify-tag --title "Rusta ${GITHUB_REF_NAME#v}" \
+              --notes-file ".github/release-notes/$GITHUB_REF_NAME.md" && exit 0
+            echo "::warning::Creating the release failed (attempt $attempt of 3)"
+            [ "$attempt" = 3 ] || sleep 30
+          done
+          exit 1
