@@ -2211,6 +2211,17 @@ mod tests {
         delay: std::time::Duration,
         answer: serde_json::Value,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Option<Arc<Gate>>,
+    }
+
+    /// When a gated [`FakeDiagnostics`] answers: once `open` is notified, and
+    /// it notifies `answered` as it does. The test's model opens it when the
+    /// agent asks for a given step ([`OpensGate`]), so the server answers
+    /// after that step's request whatever the machine's speed.
+    #[derive(Default)]
+    struct Gate {
+        open: tokio::sync::Notify,
+        answered: tokio::sync::Notify,
     }
 
     impl FakeDiagnostics {
@@ -2232,6 +2243,15 @@ mod tests {
                 delay,
                 answer,
                 calls: Arc::default(),
+                gate: None,
+            }
+        }
+
+        /// A server that answers `answer` only once `gate` is opened.
+        fn gated(answer: serde_json::Value, gate: &Arc<Gate>) -> Self {
+            Self {
+                gate: Some(Arc::clone(gate)),
+                ..Self::new(std::time::Duration::ZERO, answer)
             }
         }
     }
@@ -2264,7 +2284,63 @@ mod tests {
             assert_eq!(input["wait_ms"], 10_000);
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
+            if let Some(gate) = &self.gate {
+                gate.open.notified().await;
+                gate.answered.notify_one();
+            }
             crate::ExecutableToolResult::text(self.answer.to_string())
+        }
+    }
+
+    /// The scripted model, opening `gate` when the agent asks for step `at`
+    /// (its first request is step 1). With `wait`, it answers that step only
+    /// once the language server has answered: the check is then done before
+    /// the agent's next request.
+    struct OpensGate {
+        llm: Arc<ScriptedLlm>,
+        gate: Arc<Gate>,
+        at: usize,
+        wait: bool,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl OpensGate {
+        fn new(llm: &Arc<ScriptedLlm>, gate: &Arc<Gate>, at: usize, wait: bool) -> Self {
+            Self {
+                llm: Arc::clone(llm),
+                gate: Arc::clone(gate),
+                at,
+                wait,
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Llm for OpensGate {
+        fn model_name(&self) -> &str {
+            "gated"
+        }
+
+        async fn chat(
+            &self,
+            messages: Vec<Message>,
+            tools: Vec<Tool>,
+            callbacks: LlmCallbacks,
+            cancel: &CancellationToken,
+        ) -> Result<StepResult, lm_bridge::errors::LlmError> {
+            if self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.at {
+                self.gate.open.notify_one();
+                if self.wait {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        self.gate.answered.notified(),
+                    )
+                    .await
+                    .expect("the language server never answered");
+                }
+            }
+            self.llm.chat(messages, tools, callbacks, cancel).await
         }
     }
 
@@ -2357,29 +2433,12 @@ mod tests {
     }
 
     /// A language server slower than the wait answers with the next request
-    /// instead. Real time: the check outlasts the 3-second wait by 0.7 s, and
-    /// the next step comes 0.8 s after it.
+    /// instead: it answers while the model works on the step after the edit,
+    /// so the note rides the request after that one.
     #[tokio::test]
     async fn a_slow_check_answers_with_the_next_request() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("main.rs");
-        struct Slow(Arc<ScriptedLlm>);
-        #[async_trait]
-        impl Llm for Slow {
-            fn model_name(&self) -> &str {
-                "slow"
-            }
-            async fn chat(
-                &self,
-                messages: Vec<Message>,
-                tools: Vec<Tool>,
-                callbacks: LlmCallbacks,
-                cancel: &CancellationToken,
-            ) -> Result<StepResult, lm_bridge::errors::LlmError> {
-                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-                self.0.chat(messages, tools, callbacks, cancel).await
-            }
-        }
         let scripted = ScriptedLlm::new(vec![
             edit_step(&path),
             StepResult {
@@ -2399,13 +2458,11 @@ mod tests {
                 stop_reason: None,
             },
         ]);
-        let llm = Slow(Arc::clone(&scripted));
+        let gate = Arc::new(Gate::default());
+        let llm = OpensGate::new(&scripted, &gate, 2, true);
         let mut agent = Agent::new(temp.path().to_path_buf(), "sys")
             .with_permission_mode(PermissionMode::BypassPermissions);
-        agent.register_tool(Arc::new(FakeDiagnostics::new(
-            std::time::Duration::from_millis(3_700),
-            one_error(),
-        )));
+        agent.register_tool(Arc::new(FakeDiagnostics::gated(one_error(), &gate)));
         agent.set_diagnostics_tool(Some("mcp__lsp__get_diagnostics".to_string()));
         agent
             .prompt(&llm, "write it", &CancellationToken::new())
@@ -2432,12 +2489,11 @@ mod tests {
 
     /// A model that ends its turn before the language server has answered
     /// for a file it changed is held at the end for the answer: an error
-    /// keeps the turn going one more step, a clean file lets it end. Real
-    /// time: each check outlasts the 3-second wait by 0.7 s.
+    /// keeps the turn going one more step, a clean file lets it end. The
+    /// server answers only once the model has been asked for the step that
+    /// ends the turn.
     #[tokio::test]
     async fn an_error_found_at_the_end_of_a_turn_keeps_it_going() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("main.rs");
         let answer = |text: &str| StepResult {
             message: Message::assistant_text(text),
             usage: TokenUsage::empty(),
@@ -2445,31 +2501,32 @@ mod tests {
             response_id: None,
             stop_reason: None,
         };
-        let run = |diagnostics: serde_json::Value, steps: Vec<StepResult>| {
-            let temp = temp.path().to_path_buf();
-            async move {
-                let scripted = ScriptedLlm::new(steps);
-                let mut agent =
-                    Agent::new(temp, "sys").with_permission_mode(PermissionMode::BypassPermissions);
-                agent.register_tool(Arc::new(FakeDiagnostics::new(
-                    std::time::Duration::from_millis(3_700),
-                    diagnostics,
-                )));
-                agent.set_diagnostics_tool(Some("mcp__lsp__get_diagnostics".to_string()));
-                let last = agent
-                    .prompt(scripted.as_ref(), "write it", &CancellationToken::new())
-                    .await
-                    .unwrap();
-                let requests = scripted.messages.lock().unwrap().clone();
-                (last.message.text_content(), requests)
-            }
+        let run = |diagnostics: serde_json::Value, answers: Vec<StepResult>| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let mut steps = vec![edit_step(&temp.path().join("main.rs"))];
+            steps.extend(answers);
+            let scripted = ScriptedLlm::new(steps);
+            let gate = Arc::new(Gate::default());
+            let server = FakeDiagnostics::gated(diagnostics, &gate);
+            let asked = Arc::clone(&server.calls);
+            let mut agent = Agent::new(temp.path().to_path_buf(), "sys")
+                .with_permission_mode(PermissionMode::BypassPermissions);
+            agent.register_tool(Arc::new(server));
+            agent.set_diagnostics_tool(Some("mcp__lsp__get_diagnostics".to_string()));
+            let last = agent
+                .prompt(
+                    &OpensGate::new(&scripted, &gate, 2, false),
+                    "write it",
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let requests = scripted.messages.lock().unwrap().clone();
+            (last.message.text_content(), requests)
         };
 
-        let (last, requests) = run(
-            one_error(),
-            vec![edit_step(&path), answer("done"), answer("fixed")],
-        )
-        .await;
+        let (last, requests) = run(one_error(), vec![answer("done"), answer("fixed")]).await;
         assert_eq!(last, "fixed");
         assert_eq!(requests.len(), 3);
         let note = requests[2].last().unwrap().text_content();
@@ -2481,7 +2538,7 @@ mod tests {
 
         let (last, requests) = run(
             serde_json::json!({ "diagnostics": [] }),
-            vec![edit_step(&path), answer("done")],
+            vec![answer("done")],
         )
         .await;
         assert_eq!(last, "done");
