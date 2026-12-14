@@ -289,8 +289,9 @@ pub async fn run_tool_call_batch(
                     if approval != "silent" && !permissions.is_allowed(&name, approval, &args, ctx)
                     {
                         fire_permission_hook(ctx, &name, &args, true, None);
+                        let reason = crate::permissions::approval_reason(approval, &args, ctx);
                         let response = permissions
-                            .request_approval(approval, None, &name, &args)
+                            .request_approval(approval, reason, &name, &args)
                             .await;
                         fire_permission_hook(ctx, &name, &args, false, Some(&response));
                         match response {

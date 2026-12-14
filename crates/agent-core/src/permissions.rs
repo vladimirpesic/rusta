@@ -472,6 +472,42 @@ pub struct PermissionEngine {
 /// The approval rule of `exit_plan_mode`: the user's review of a plan.
 pub const PLAN_REVIEW_RULE: &str = "exit_plan_mode";
 
+/// The approval rule of the tools that only read files — `read_file`,
+/// `read_media`, `grep`, `glob`, `list_dir`. A read inside the workspace (the
+/// allowed roots, this run's spill files, the readable paths) asks nothing,
+/// in every mode and in plan mode too; one outside it is asked about as a
+/// command is, unless the mode lets it run: `bypass_permissions` does.
+pub const READ_FILES_RULE: &str = "read_files";
+
+/// What a call of a file reader reads: its `path`, or the working directory.
+fn read_target(input: &Value) -> &str {
+    input
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or(".")
+}
+
+/// Whether a file reader's call reads inside the workspace
+/// ([`ExecutableToolContext::resolve_readable_path`]).
+fn reads_inside_workspace(input: &Value, ctx: &ExecutableToolContext) -> bool {
+    ctx.resolve_readable_path(std::path::Path::new(read_target(input)))
+        .is_ok()
+}
+
+/// Why a call under `rule` is asked about, for the approval prompt, when the
+/// rule says more than the call: for a file reader, that it reads outside the
+/// workspace, and where.
+pub fn approval_reason(rule: &str, input: &Value, ctx: &ExecutableToolContext) -> Option<String> {
+    (rule == READ_FILES_RULE).then(|| {
+        let target = read_target(input);
+        let shown = ctx
+            .resolve_path_to_read(std::path::Path::new(target))
+            .map_or_else(|_| target.to_string(), |path| path.display().to_string());
+        format!("a read outside the workspace: {shown}")
+    })
+}
+
 /// The rule key a dangerous command is asked about under: `rm -rf` allowed
 /// for the session does not allow `shutdown`.
 const DANGEROUS_COMMAND_RULE: &str = "dangerous-command";
@@ -753,6 +789,12 @@ impl PermissionEngine {
             return true;
         }
 
+        // A file reader reading inside the workspace asks nothing, in plan
+        // mode too.
+        if rule == READ_FILES_RULE && reads_inside_workspace(input, ctx) {
+            return true;
+        }
+
         // A command that only reads asks nothing, in plan mode too, unless
         // the user refused it for the session.
         if tool_name == "bash"
@@ -836,6 +878,8 @@ impl Default for PermissionEngine {
 ///   answers neither `bash` nor the file tools, nor another server's tools.
 /// - **`write_file` and `edit_file`** share theirs: a "yes for the session" to
 ///   an edit is a yes to every edit, as `accept_edits` gives.
+/// - **The file readers** share [`READ_FILES_RULE`]: a "yes for the session"
+///   to a read outside the workspace is a yes to every such read.
 /// - **Anything else** keeps its rule: a configured rule, a built-in
 ///   guardrail, a kind of dangerous command.
 fn session_key(rule: &str, tool_name: &str, input: &Value) -> String {
@@ -1046,6 +1090,65 @@ mod tests {
         assert!(engine.is_allowed("write_file", "write_file", &Value::Null, &ctx()));
         assert!(engine.is_allowed("edit_file", "write_file", &Value::Null, &ctx()));
         assert!(!engine.is_allowed("mcp__docs__write_page", "write_file", &Value::Null, &ctx()));
+    }
+
+    /// A file reader reads inside the workspace unasked, in every mode and in
+    /// plan mode too. Outside it, the read is asked about — saying so, and
+    /// where — unless the mode lets it run, as `bypass_permissions` does; a
+    /// yes for the session lets every read outside run.
+    #[tokio::test]
+    async fn a_read_outside_the_workspace_is_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "x\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ctx = ExecutableToolContext {
+            cwd: dir.path().to_path_buf(),
+            ..ctx()
+        };
+        let read = |path: &std::path::Path| serde_json::json!({ "path": path });
+        let inside = [
+            read(std::path::Path::new("notes.txt")),
+            read(dir.path()),
+            serde_json::json!({ "pattern": "*.txt" }),
+        ];
+        let away = read(&outside.path().join("lib.rs"));
+        let plan_mode = Arc::new(AtomicBool::new(false));
+
+        for mode in [PermissionMode::Default, PermissionMode::AcceptEdits] {
+            let mut engine = PermissionEngine::with_hook(mode, Arc::new(AllowSessionHook));
+            engine.set_plan_mode(Arc::clone(&plan_mode));
+            for tool in ["read_file", "read_media", "grep", "glob", "list_dir"] {
+                for input in &inside {
+                    assert!(
+                        engine.is_allowed(tool, READ_FILES_RULE, input, &ctx),
+                        "{tool} {input}"
+                    );
+                }
+                assert!(
+                    !engine.is_allowed(tool, READ_FILES_RULE, &away, &ctx),
+                    "{tool}"
+                );
+            }
+            plan_mode.store(true, Ordering::SeqCst);
+            assert!(engine.is_allowed("read_file", READ_FILES_RULE, &inside[0], &ctx));
+            plan_mode.store(false, Ordering::SeqCst);
+
+            let reason = approval_reason(READ_FILES_RULE, &away, &ctx).unwrap();
+            assert!(
+                reason.starts_with("a read outside the workspace: "),
+                "{reason}"
+            );
+            assert!(reason.ends_with("lib.rs"), "{reason}");
+            engine
+                .request_approval(READ_FILES_RULE, Some(reason), "read_file", &away)
+                .await;
+            let elsewhere = read(std::path::Path::new("/etc/hostname"));
+            assert!(engine.is_allowed("grep", READ_FILES_RULE, &elsewhere, &ctx));
+        }
+
+        let engine = PermissionEngine::new(PermissionMode::BypassPermissions);
+        assert!(engine.is_allowed("read_file", READ_FILES_RULE, &away, &ctx));
+        assert_eq!(approval_reason("run_command", &away, &ctx), None);
     }
 
     /// A command that only reads inside the workspace runs unasked, in plan

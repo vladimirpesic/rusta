@@ -680,6 +680,25 @@ impl ExecutableToolContext {
         Err(denied)
     }
 
+    /// `path` resolved for a tool that only reads files: relative to `cwd`,
+    /// canonical where it exists, and anywhere. Such a tool reads outside the
+    /// workspace ([`resolve_readable_path`](Self::resolve_readable_path)) only
+    /// once the permission engine lets it
+    /// ([`READ_FILES_RULE`](crate::permissions::READ_FILES_RULE)): asked about
+    /// as a command is, unless the session's mode lets it run.
+    pub fn resolve_path_to_read(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<std::path::PathBuf, String> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.cwd.join(path)
+        };
+        canonicalize_or_resolve(&abs)
+            .map_err(|e| format!("Failed to resolve {}: {e}", abs.display()))
+    }
+
     fn allowed_roots(&self) -> Vec<std::path::PathBuf> {
         let mut roots = vec![self.cwd.clone()];
         roots.extend(self.allowed_paths.iter().cloned());

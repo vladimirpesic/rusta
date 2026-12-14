@@ -58,7 +58,7 @@ impl ExecutableTool for ListDirTool {
     }
 
     fn approval_rule(&self, _input: &serde_json::Value) -> &str {
-        "silent"
+        crate::permissions::READ_FILES_RULE
     }
 
     async fn execute(
@@ -68,7 +68,7 @@ impl ExecutableTool for ListDirTool {
         _tool_call_id: &str,
     ) -> ExecutableToolResult {
         let path = input.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-        let path = match ctx.resolve_allowed_path(std::path::Path::new(path)) {
+        let path = match ctx.resolve_path_to_read(std::path::Path::new(path)) {
             Ok(p) => p,
             Err(e) => return ExecutableToolResult::error(e),
         };

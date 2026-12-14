@@ -82,11 +82,16 @@ adding or renaming a tool fails that test until this table is updated.
   directly inside `src`, and `src/**/*.rs` at any depth below it. Matches inside
   the working directory are listed relative to it, with `/` between folders on
   every platform.
-- **`grep`** and **`list_dir`** search and list within the workspace.
+- **`grep`** and **`list_dir`** search and list a directory, the working
+  directory by default.
 
-The file tools resolve paths within the working directory and the allowed paths
-(`--allow-path`, `allowed_paths`, `--add-dir`). `read_file` and `grep` can also
-open this session's spill files and its records, which lie outside them.
+The tools that write resolve paths within the workspace: the working directory
+and the allowed paths (`--allow-path`, `allowed_paths`, `--add-dir`). The tools
+that only read — `read_file`, `read_media`, `grep`, `glob`, `list_dir` — read
+there, and this session's spill files and records, without asking; anywhere
+else, such as a dependency's source or a log in `/tmp`, they read once
+permitted: in `bypass_permissions` (`--yes`) unasked, otherwise as the approval
+prompt answers (see [Permissions](permissions.md#reads-outside-the-workspace)).
 
 When a tool touches a subdirectory that has its own `AGENTS.md`, `CLAUDE.md` or
 `.rusta/AGENTS.md`, and the system prompt does not carry it, the next request

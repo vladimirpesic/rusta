@@ -128,7 +128,7 @@ impl ExecutableTool for ReadFileTool {
     }
 
     fn approval_rule(&self, _input: &Value) -> &str {
-        "silent"
+        crate::permissions::READ_FILES_RULE
     }
 
     async fn execute(
@@ -141,7 +141,7 @@ impl ExecutableTool for ReadFileTool {
         if raw_path.trim().is_empty() {
             return ExecutableToolResult::error("path is required");
         }
-        let path = match ctx.resolve_readable_path(Path::new(raw_path)) {
+        let path = match ctx.resolve_path_to_read(Path::new(raw_path)) {
             Ok(p) => p,
             Err(e) => return ExecutableToolResult::error(e),
         };
@@ -1172,6 +1172,20 @@ mod tests {
 
     async fn read(ctx: &ExecutableToolContext, args: Value) -> ExecutableToolResult {
         ReadFileTool::new().execute(args, ctx, "r").await
+    }
+
+    /// The tool reads a file outside the workspace: whether such a read runs
+    /// is the permission engine's to decide
+    /// ([`crate::permissions::READ_FILES_RULE`]).
+    #[tokio::test]
+    async fn a_file_outside_the_workspace_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("lib.go");
+        std::fs::write(&file, "package lib\n").unwrap();
+        let result = read(&ctx(dir.path()), json!({"path": file})).await;
+        assert!(!result.is_error, "{}", result.text_content());
+        assert!(result.text_content().contains("package lib"));
     }
 
     fn numbered_lines(n: usize) -> String {

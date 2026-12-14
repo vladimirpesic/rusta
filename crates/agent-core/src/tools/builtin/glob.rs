@@ -104,7 +104,7 @@ impl ExecutableTool for GlobTool {
     }
 
     fn approval_rule(&self, _input: &Value) -> &str {
-        "silent"
+        crate::permissions::READ_FILES_RULE
     }
 
     async fn execute(
@@ -118,7 +118,7 @@ impl ExecutableTool for GlobTool {
             Err(e) => return ExecutableToolResult::error(e),
         };
         let root = match &request.path {
-            Some(path) => match ctx.resolve_allowed_path(Path::new(path)) {
+            Some(path) => match ctx.resolve_path_to_read(Path::new(path)) {
                 Ok(root) => root,
                 Err(e) => return ExecutableToolResult::error(e),
             },
@@ -581,20 +581,26 @@ mod tests {
         assert_eq!(listed(&result), ["b/two.rs"]);
     }
 
+    /// The tool searches wherever it is pointed: whether a search outside
+    /// the workspace runs is the permission engine's to decide
+    /// ([`crate::permissions::READ_FILES_RULE`]).
     #[tokio::test]
-    async fn a_path_outside_the_allowed_roots_is_refused() {
+    async fn a_directory_outside_the_workspace_is_searched() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
+        touch(outside.path(), "lib/source.go");
         let result = glob(
             &ctx(dir.path()),
-            json!({"pattern": "*", "path": outside.path()}),
+            json!({"pattern": "**/*.go", "path": outside.path()}),
         )
         .await;
-        assert!(result.is_error);
+        assert!(!result.is_error, "{}", result.text_content());
+        let found = outside.path().join("lib").join("source.go");
+        let found = std::fs::canonicalize(found).unwrap();
         assert!(
-            result
-                .text_content()
-                .contains("outside allowed directories")
+            result.text_content().contains(found.to_str().unwrap()),
+            "{}",
+            result.text_content()
         );
     }
 

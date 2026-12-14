@@ -6,6 +6,7 @@ the write guard, and the trust a project's own config needs.
 
 - [Permission modes](#permission-modes)
 - [Rules](#rules)
+- [Reads outside the workspace](#reads-outside-the-workspace)
 - [Commands that only read](#commands-that-only-read)
 - [Dangerous commands](#dangerous-commands)
 - [Built-in guardrails](#built-in-guardrails)
@@ -18,8 +19,8 @@ the write guard, and the trust a project's own config needs.
 
 | Mode | Behaviour |
 | --- | --- |
-| `default` | Reads run without asking, and so do [commands that only read](#commands-that-only-read); edits, other commands and MCP calls that change something are asked about |
-| `accept_edits` | File edits run without asking; commands that do more than read are still asked about |
+| `default` | Reads inside the workspace run without asking, and so do [commands that only read](#commands-that-only-read); edits, other commands, [reads outside the workspace](#reads-outside-the-workspace) and MCP calls that change something are asked about |
+| `accept_edits` | File edits run without asking; commands that do more than read, and reads outside the workspace, are still asked about |
 | `bypass_permissions` | Nothing is asked about, except the guardrails below and a plan review |
 
 Set the mode with `--permission-mode` (`RUSTA_PERMISSION_MODE`,
@@ -37,6 +38,8 @@ covers that call and no wider:
   files is asked about like `bash` or the file tools, but an answer for it
   answers neither them nor another MCP tool.
 - **`write_file` and `edit_file`:** every edit, as `accept_edits` gives.
+- **A read outside the workspace:** every such read, by any of the file
+  readers.
 - **A rule, a guardrail or a dangerous command:** what it covers, as said in
   their sections below.
 
@@ -83,6 +86,18 @@ file it comes from (`asked by rule "ask-first" in project config
 other: a "yes for the session" to one rule never answers for another rule, whatever the
 names, nor for a built-in guardrail or a tool's own approval. Two rules of one
 file may not share a name; Rusta refuses such a config file.
+
+## Reads outside the workspace
+
+The tools that only read files — `read_file`, `read_media`, `grep`, `glob` and
+`list_dir` — read inside the workspace without asking, in every mode and in plan
+mode too: the working directory, the allowed paths, and this session's spill
+files and records. A read anywhere else — a dependency's source in the Go module
+cache or `site-packages`, a log a command wrote to `/tmp` — is asked about as a
+command is, the prompt saying `a read outside the workspace` and where.
+`bypass_permissions` (`--yes`) runs it unasked, as it runs a command that reads
+there. A run with nobody to answer refuses it otherwise; add the folder with
+`--allow-path` to read it unasked.
 
 ## Commands that only read
 

@@ -160,7 +160,7 @@ impl ExecutableTool for ReadMediaTool {
     }
 
     fn approval_rule(&self, _input: &serde_json::Value) -> &str {
-        "silent"
+        crate::permissions::READ_FILES_RULE
     }
 
     async fn execute(
@@ -172,7 +172,7 @@ impl ExecutableTool for ReadMediaTool {
         let path = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
         // Readable, not just allowed: an MCP tool's image is saved in the
         // spill directory, and its caption points here.
-        let path = match ctx.resolve_readable_path(std::path::Path::new(path)) {
+        let path = match ctx.resolve_path_to_read(std::path::Path::new(path)) {
             Ok(p) => p,
             Err(e) => return ExecutableToolResult::error(e),
         };
