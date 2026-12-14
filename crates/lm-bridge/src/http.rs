@@ -77,6 +77,10 @@ fn tls_config() -> &'static rustls::ClientConfig {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
+        // ring has no post-quantum key exchange, and rustls marks its provider deprecated
+        // for that; the provider with one, aws-lc, is the C library the glibc-2.17
+        // build keeps out (see the workspace manifest).
+        #[allow(deprecated)]
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
