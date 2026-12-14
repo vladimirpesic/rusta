@@ -100,6 +100,12 @@ impl ExecutableTool for AskUserQuestionTool {
         "ask_user"
     }
 
+    /// Offered while someone can answer: a headless run that bypasses
+    /// permissions (`-p … --yes`) has nobody to ask.
+    fn is_available(&self, ctx: &ExecutableToolContext) -> bool {
+        ctx.user_interaction.is_some()
+    }
+
     async fn execute(
         &self,
         input: serde_json::Value,

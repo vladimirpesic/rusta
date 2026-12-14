@@ -6,12 +6,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_core::Agent;
 use agent_core::vision_fallback::VisionFallback;
+use agent_core::{Agent, UserInteraction};
 
 /// Built-in tools advertised by a fresh agent with no active goal, once it
-/// has a search service for `web_search` and a way to see media for
-/// `read_media`; without them, those two are not offered.
+/// has a search service for `web_search`, a way to see media for
+/// `read_media` and someone to answer `ask_user` and `ask_user_question`;
+/// without them, those four are not offered.
 ///
 /// Two further tools — `update_goal` and `set_goal_budget` — are registered by
 /// `Agent::new` but hidden by `list_tools` until a goal is active, so the
@@ -52,7 +53,7 @@ const VISIBLE_WITHOUT_ACTIVE_GOAL: &[&str] = &[
 const HIDDEN_UNTIL_GOAL_ACTIVE: &[&str] = &["set_goal_budget", "update_goal"];
 
 /// Offered only with what they need, which a bare agent lacks.
-const NEED_A_SERVICE: &[&str] = &["read_media", "web_search"];
+const NEED_A_SERVICE: &[&str] = &["ask_user", "ask_user_question", "read_media", "web_search"];
 
 fn sorted(mut v: Vec<String>) -> Vec<String> {
     v.sort();
@@ -75,11 +76,23 @@ impl VisionFallback for Describer {
     }
 }
 
+/// Someone to answer the agent's questions: `ask_user` and
+/// `ask_user_question` are offered once one is attached.
+struct Answering;
+
+#[async_trait::async_trait]
+impl UserInteraction for Answering {
+    async fn ask(&self, _question: &str) -> Option<String> {
+        None
+    }
+}
+
 /// An agent with all the built-in tools available.
 fn equipped_agent() -> Agent {
     Agent::new(PathBuf::from("."), "test")
         .with_search_url("https://search.example/?q={query}")
         .with_vision_fallback(Arc::new(Describer))
+        .with_user_interaction(Arc::new(Answering))
 }
 
 #[test]
@@ -121,8 +134,9 @@ fn visible_builtin_tool_count_is_stable() {
     );
 }
 
-/// Without a search service or a way to see media, `web_search` and
-/// `read_media` are left out, and only they.
+/// Without a search service, a way to see media or anyone to answer,
+/// `web_search`, `read_media`, `ask_user` and `ask_user_question` are left
+/// out, and only they.
 #[test]
 fn tools_that_cannot_work_are_not_listed() {
     let actual = sorted(Agent::new(PathBuf::from("."), "test").list_tools());

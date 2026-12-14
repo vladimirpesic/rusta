@@ -40,6 +40,8 @@ does not list it. If the model asks `select_tools` for one, it is told why.
   On a GLM Coding Plan, it is offered only with `search_url`; the plan's hosted
   search server serves the model instead.
 - **`read_media`** needs a model that takes images or video, or a vision fallback.
+- **`ask_user`** and **`ask_user_question`** need someone to answer: a headless
+  run that bypasses permissions (`-p … --yes`) is offered neither.
 - **`skill`** needs a skill the model may run.
 
 This list is pinned by `crates/agent-core/tests/builtin_tools_snapshot.rs`:

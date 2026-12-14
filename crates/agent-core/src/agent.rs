@@ -5762,6 +5762,29 @@ mod tests {
     /// The built-in profiles' tool lists reach the sub-agent's registry:
     /// `explore` is read-only, `plan` has no shell, and `coder`
     /// cannot spawn agents.
+    /// The tools that ask the user are offered only while someone can answer:
+    /// a headless run that bypasses permissions has no interaction channel,
+    /// and a call would only fail.
+    #[test]
+    fn the_question_tools_wait_for_someone_to_answer() {
+        struct Answering;
+        #[async_trait]
+        impl UserInteraction for Answering {
+            async fn ask(&self, _question: &str) -> Option<String> {
+                Some("yes".to_string())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new(temp.path().to_path_buf(), "sys");
+        let asking = |agent: &Agent| {
+            let tools = agent.list_tools();
+            ["ask_user", "ask_user_question"].map(|name| tools.iter().any(|tool| tool == name))
+        };
+        assert_eq!(asking(&agent), [false, false]);
+        agent.set_user_interaction(Arc::new(Answering));
+        assert_eq!(asking(&agent), [true, true]);
+    }
+
     #[test]
     fn builtin_profiles_cut_the_subagents_tool_table() {
         use crate::tools::builtin::subagent::spawn_with_profile;
