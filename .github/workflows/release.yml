@@ -112,6 +112,10 @@ jobs:
               dlls=$("$objdump" -p "$bin" | sed -n 's/^ *DLL Name: //p')
               echo "$dlls"
               ! grep -iE 'vcruntime|msvcp|ucrtbase|api-ms-win-crt' <<<"$dlls"
+              # The main thread's 8 MiB stack (crates/rusta-cli/build.rs).
+              stack=$("$objdump" -p "$bin" | awk '/SizeOfStackReserve/ {print $2}')
+              echo "main thread stack: 0x$stack"
+              test $((16#$stack)) -eq 8388608
               ;;
           esac
 

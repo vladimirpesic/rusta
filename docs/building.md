@@ -65,7 +65,9 @@ The release workflow (`.github/workflows/release.yml`) builds every archive on
 GitHub Actions, each on its own platform's runner, and checks each binary: it
 reports the version in `Cargo.toml`, it needs glibc 2.17 at most on Linux and
 macOS 11 on macOS, and it links no C++ runtime or OpenSSL, nor on Windows the
-Visual C++ runtime. Pushing a tag `v<version>` builds the archives and publishes
+Visual C++ runtime. On Windows the binary also reserves the 8 MiB main-thread
+stack that Linux and macOS give a program (`crates/rusta-cli/build.rs`); Windows'
+own 1 MiB is too little for a debug build. Pushing a tag `v<version>` builds the archives and publishes
 them, with their checksums and a build provenance attestation of each, as a GitHub
 release; the tag must match the version in
 `Cargo.toml`, and the release's notes are `.github/release-notes/v<version>.md`,
