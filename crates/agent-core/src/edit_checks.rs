@@ -46,8 +46,9 @@ pub const EDIT_CHECK_WAIT: Duration = Duration::from_secs(3);
 /// The longest the end of a turn waits for the checks still running.
 pub const TURN_END_WAIT: Duration = Duration::from_secs(15);
 /// The longest the first change to a file waits for the server's word on the
-/// file as it was ([`note_before_change`]).
-pub const BEFORE_CHANGE_WAIT: Duration = Duration::from_secs(5);
+/// file as it was ([`note_before_change`]): long enough for a language server
+/// that starts on that first check, and analyses a large file under load.
+pub const BEFORE_CHANGE_WAIT: Duration = Duration::from_secs(15);
 /// How long a check lets a server that pushes its diagnostics take, where
 /// the tool takes the bound.
 const PUSH_WAIT_MS: u64 = 10_000;

@@ -63,7 +63,7 @@ adding or renaming a tool fails that test until this table is updated.
   `write_file` or `edit_file` changes is checked with its `get_diagnostics`, and
   the errors the change brought (never warnings) come with the call's result, at
   most 20 of them, so a change that breaks the build is fixed at once. Before the
-  first change to a file, the file is checked as it is, waiting five seconds at
+  first change to a file, the file is checked as it is, waiting 15 seconds at
   most: errors it had then are left out after, only counted ("besides the 20 it
   had before your changes"), and a file the agent creates had none. When that
   check does not answer in time, every error is told. A file whose new errors
