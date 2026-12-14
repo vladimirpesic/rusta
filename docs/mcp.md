@@ -220,4 +220,6 @@ result, those the file had before it only counted (see [Tools](tools.md#files));
 `diagnostics_after_edit = false` turns that off. With
 Devscriptor 1.1.0 or newer, a Rust file's check includes what rust-analyzer's
 `cargo check` finds, type errors among them; an older Devscriptor reports the
-language server's own analysis alone.
+language server's own analysis alone. Devscriptor 1.2.0 and newer leave
+rust-analyzer's own analysis out, syntax errors apart, when the toolchain has no
+`rust-src`, without which it reports valid code wrong.

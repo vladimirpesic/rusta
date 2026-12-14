@@ -8,7 +8,11 @@ correctly, efficiently, and without hallucination.
 It describes Devscriptor 1.0.0 and newer, which keeps its index current by
 itself and gives LSP results a quotable `cite`. Devscriptor 1.0.7 and newer
 also say in an answer when the workspace is not indexed (`notice`) and which
-Context Graph notes match a search (`context_notes`).
+Context Graph notes match a search (`context_notes`). Devscriptor 1.2.0 and
+newer find every kind of type with `search_classes`, answer `get_file_context`
+with an outline of the file, and resolve a qualified `name` (`Cart.total`) or
+a field's in the LSP tools; with an older one, `search_classes` finds classes
+alone and `get_file_context` answers with excerpts.
 
 ---
 
