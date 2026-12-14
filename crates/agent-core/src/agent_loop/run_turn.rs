@@ -529,7 +529,9 @@ pub async fn run_turn(
         }
         // The language server's word on files changed in the steps before,
         // that came after their results went out.
-        if let Some(words) = crate::edit_checks::later_words(tool_ctx).await {
+        if let Some(words) =
+            crate::edit_checks::later_words(tool_ctx, tool_event_sender.as_ref()).await
+        {
             context.add_message(Message::user(words));
         }
 
@@ -712,8 +714,12 @@ pub async fn run_turn(
                 // changed: an error it finds keeps the turn going, as the
                 // model would otherwise end it with the file broken.
                 if turn_end_checks < MAX_TURN_END_CHECKS
-                    && let Some(errors) =
-                        crate::edit_checks::errors_at_turn_end(tool_ctx, cancel).await
+                    && let Some(errors) = crate::edit_checks::errors_at_turn_end(
+                        tool_ctx,
+                        cancel,
+                        tool_event_sender.as_ref(),
+                    )
+                    .await
                 {
                     turn_end_checks += 1;
                     context.add_message(Message::user(errors));
@@ -808,6 +814,19 @@ pub async fn run_turn(
             });
         }
 
+        // The language server's word on the files the calls are about to
+        // change, as they are: what it says after is told against it.
+        let to_change: Vec<_> = step
+            .message
+            .tool_calls
+            .iter()
+            .filter_map(|call| changed_path(call, tool_ctx))
+            .collect();
+        if !to_change.is_empty() {
+            crate::edit_checks::note_before_change(tool_ctx, &registry, permissions, to_change)
+                .await;
+        }
+
         // Execute tools and append results.
         let tool_calls = step.message.tool_calls.clone();
         let batch = run_tool_call_batch(
@@ -847,8 +866,14 @@ pub async fn run_turn(
                 let mut checked = if changed.is_empty() {
                     std::collections::HashMap::new()
                 } else {
-                    crate::edit_checks::check_changed(tool_ctx, &registry, permissions, changed)
-                        .await
+                    crate::edit_checks::check_changed(
+                        tool_ctx,
+                        &registry,
+                        permissions,
+                        changed,
+                        tool_event_sender.as_ref(),
+                    )
+                    .await
                 };
                 for mut msg in outcome.messages {
                     if let Some(words) = msg.tool_call_id.as_ref().and_then(|id| checked.remove(id))
@@ -978,17 +1003,25 @@ fn changed_files(
 ) -> Vec<(String, std::path::PathBuf)> {
     calls
         .iter()
-        .filter(|call| matches!(call.name.as_str(), "write_file" | "edit_file"))
         .filter(|call| !failed.contains(&call.id))
-        .filter_map(|call| {
-            let args: serde_json::Value = serde_json::from_str(call.arguments.as_deref()?).ok()?;
-            let path = args.get("path")?.as_str()?;
-            let path = tool_ctx
-                .resolve_allowed_path(std::path::Path::new(path))
-                .ok()?;
-            Some((call.id.clone(), path))
-        })
+        .filter_map(|call| Some((call.id.clone(), changed_path(call, tool_ctx)?)))
         .collect()
+}
+
+/// The file `call` writes or edits, resolved as the tool resolves it; `None`
+/// for a call of another tool, or one whose path the tool would refuse.
+fn changed_path(
+    call: &lm_bridge::message::ToolCall,
+    tool_ctx: &ExecutableToolContext,
+) -> Option<std::path::PathBuf> {
+    if !matches!(call.name.as_str(), "write_file" | "edit_file") {
+        return None;
+    }
+    let args: serde_json::Value = serde_json::from_str(call.arguments.as_deref()?).ok()?;
+    let path = args.get("path")?.as_str()?;
+    tool_ctx
+        .resolve_allowed_path(std::path::Path::new(path))
+        .ok()
 }
 
 /// The most tokens the files brought back after a compaction may take

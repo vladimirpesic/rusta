@@ -61,14 +61,20 @@ adding or renaming a tool fails that test until this table is updated.
   handled as described in [Write safety](permissions.md#write-safety).
 - **The language server's word.** Where the session has Devscriptor, each file
   `write_file` or `edit_file` changes is checked with its `get_diagnostics`, and
-  the file's errors (never its warnings) come with the call's result, at most 20
-  of them, so a change that breaks the build is fixed at once. A file whose
-  errors the agent was told of is said to have none once they are gone; a file
-  without errors adds nothing. The check waits three seconds at most: a language
+  the errors the change brought (never warnings) come with the call's result, at
+  most 20 of them, so a change that breaks the build is fixed at once. Before the
+  first change to a file, the file is checked as it is, waiting five seconds at
+  most: errors it had then are left out after, only counted ("besides the 20 it
+  had before your changes"), and a file the agent creates had none. When that
+  check does not answer in time, every error is told. A file whose new errors
+  the agent was told of is said to have none once they are gone; a file without
+  new errors adds nothing. The check after a change waits three seconds at most: a language
   server that takes longer, as one does when it starts or first reads a file,
   answers with the next step instead. When the agent ends its turn while a check
   still runs, the end waits for it, 15 seconds at most, and errors it finds keep
-  the turn going one more step, up to three times a turn. A check still running
+  the turn going one more step, up to three times a turn; errors the file had
+  before do not. Under `--stream-json` each word is also a `language_server`
+  event (see [Usage](usage.md#--stream-json)). A check still running
   when the file changes again or the next turn starts is dropped. An answer the
   server gave for an older text of the file is not passed on, nor one that finds
   no errors while the server's check of the file still runs. The check runs only

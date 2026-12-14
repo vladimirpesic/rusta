@@ -751,7 +751,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|e: &crate::agent_loop::types::ToolEvent| e.id().to_string())
+            .filter_map(|e: &crate::agent_loop::types::ToolEvent| e.id().map(str::to_string))
             .collect();
         assert!(!ids.is_empty());
         assert!(ids.iter().all(|id| id == "my-bash-id"));

@@ -2344,6 +2344,23 @@ mod tests {
         }
     }
 
+    /// What the language server said, as [`language_server_events`] keeps
+    /// it: `(call id, words)`.
+    type Said = Arc<std::sync::Mutex<Vec<(Option<String>, String)>>>;
+
+    /// A tool-event sender that keeps what the language server said
+    /// ([`ToolEvent::LanguageServer`]).
+    fn language_server_events() -> (crate::agent_loop::types::ToolEventSender, Said) {
+        let said = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&said);
+        let sender: crate::agent_loop::types::ToolEventSender = Arc::new(move |event| {
+            if let crate::agent_loop::types::ToolEvent::LanguageServer { id, text } = event {
+                kept.lock().unwrap().push((id, text));
+            }
+        });
+        (sender, said)
+    }
+
     fn edit_step(path: &std::path::Path) -> StepResult {
         StepResult {
             message: Message::assistant_tool_calls(vec![
@@ -2368,7 +2385,8 @@ mod tests {
     }
 
     /// A file the agent writes is checked by the language server, and its
-    /// errors ride the call's result.
+    /// errors ride the call's result; the front-end is told them with the
+    /// call's id. The file is new, so every error is the agent's.
     #[tokio::test]
     async fn the_errors_of_a_written_file_ride_its_result() {
         let temp = tempfile::tempdir().unwrap();
@@ -2383,8 +2401,10 @@ mod tests {
                 stop_reason: None,
             },
         ]);
+        let (events, said) = language_server_events();
         let mut agent = Agent::new(temp.path().to_path_buf(), "sys")
-            .with_permission_mode(PermissionMode::BypassPermissions);
+            .with_permission_mode(PermissionMode::BypassPermissions)
+            .with_tool_event_sender(events);
         let diagnostics = FakeDiagnostics::new(std::time::Duration::ZERO, one_error());
         let calls = Arc::clone(&diagnostics.calls);
         agent.register_tool(Arc::new(diagnostics));
@@ -2394,6 +2414,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            *said.lock().unwrap(),
+            [(
+                Some("tc-edit".to_string()),
+                "The language server reports 1 new error in main.rs as it is now:\n\
+                 main.rs:1:13: cannot find value `broken` [rustc E0425]"
+                    .to_string()
+            )]
+        );
         let result = agent
             .history()
             .into_iter()
@@ -2402,7 +2431,7 @@ mod tests {
             .text_content();
         assert!(
             result.ends_with(
-                "\n\nThe language server reports 1 error in main.rs as it is now:\n\
+                "\n\nThe language server reports 1 new error in main.rs as it is now:\n\
                  main.rs:1:13: cannot find value `broken` [rustc E0425]"
             ),
             "{result}"
@@ -2432,9 +2461,124 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// A language server that reads the file on disk: one error for each
+    /// line holding `bug`, saying the line's text.
+    struct DiskDiagnostics {
+        definition: Tool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::agent_loop::types::ExecutableTool for DiskDiagnostics {
+        fn tool_definition(&self) -> &Tool {
+            &self.definition
+        }
+
+        fn accesses(&self, _input: &serde_json::Value) -> crate::ToolAccesses {
+            crate::ToolAccesses::none()
+        }
+
+        fn approval_rule(&self, _input: &serde_json::Value) -> &str {
+            "silent"
+        }
+
+        fn is_read_only(&self) -> bool {
+            true
+        }
+
+        async fn execute(
+            &self,
+            input: serde_json::Value,
+            _ctx: &ExecutableToolContext,
+            _tool_call_id: &str,
+        ) -> crate::ExecutableToolResult {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path = input["file_path"].as_str().unwrap();
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let diagnostics: Vec<serde_json::Value> = text
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line.contains("bug"))
+                .map(|(number, line)| {
+                    serde_json::json!({
+                        "range": {"start": {"line": number, "character": 0}},
+                        "severity": "error", "message": line.trim()
+                    })
+                })
+                .collect();
+            crate::ExecutableToolResult::text(
+                serde_json::json!({ "diagnostics": diagnostics }).to_string(),
+            )
+        }
+    }
+
+    /// Before the agent first changes a file, the language server is asked
+    /// what it finds there: the errors the file had are left out of what
+    /// the agent hears after, only counted, and the change's own are told.
+    /// The file is asked about once, not before each change.
+    #[tokio::test]
+    async fn the_errors_a_file_had_before_the_agents_change_are_left_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db.py");
+        std::fs::write(&path, "x = old bug\ny = 2\n").unwrap();
+        let edit = |id: &str, old: &str, new: &str| StepResult {
+            message: Message::assistant_tool_calls(vec![
+                ToolCall::new(id, "edit_file").with_arguments(
+                    serde_json::json!({ "path": path, "old_string": old, "new_string": new })
+                        .to_string(),
+                ),
+            ]),
+            usage: TokenUsage::empty(),
+            finish_reason: Some(FinishReason::ToolCalls),
+            response_id: None,
+            stop_reason: None,
+        };
+        let llm = ScriptedLlm::new(vec![
+            edit("tc-1", "y = 2", "y = 3"),
+            edit("tc-2", "y = 3", "y = new bug"),
+            StepResult {
+                message: Message::assistant_text("done"),
+                usage: TokenUsage::empty(),
+                finish_reason: Some(FinishReason::Stop),
+                response_id: None,
+                stop_reason: None,
+            },
+        ]);
+        let (events, said) = language_server_events();
+        let mut agent = Agent::new(temp.path().to_path_buf(), "sys")
+            .with_permission_mode(PermissionMode::BypassPermissions)
+            .with_tool_event_sender(events);
+        let diagnostics = DiskDiagnostics {
+            definition: FakeDiagnostics::new(std::time::Duration::ZERO, serde_json::Value::Null)
+                .definition,
+            calls: Arc::default(),
+        };
+        let calls = Arc::clone(&diagnostics.calls);
+        agent.register_tool(Arc::new(diagnostics));
+        agent.set_diagnostics_tool(Some("mcp__lsp__get_diagnostics".to_string()));
+        agent
+            .prompt(llm.as_ref(), "fix it", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *said.lock().unwrap(),
+            [(
+                Some("tc-2".to_string()),
+                "The language server reports 1 new error in db.py as it is now, besides the 1 \
+                 it had before your changes:\ndb.py:2:1: y = new bug"
+                    .to_string()
+            )],
+            "the first change brought no error: nothing is said of the old one"
+        );
+        // Asked once before the first change, and once after each.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
     /// A language server slower than the wait answers with the next request
     /// instead: it answers while the model works on the step after the edit,
-    /// so the note rides the request after that one.
+    /// so the note rides the request after that one, and the front-end is
+    /// told it without a call's id.
     #[tokio::test]
     async fn a_slow_check_answers_with_the_next_request() {
         let temp = tempfile::tempdir().unwrap();
@@ -2460,14 +2604,20 @@ mod tests {
         ]);
         let gate = Arc::new(Gate::default());
         let llm = OpensGate::new(&scripted, &gate, 2, true);
+        let (events, said) = language_server_events();
         let mut agent = Agent::new(temp.path().to_path_buf(), "sys")
-            .with_permission_mode(PermissionMode::BypassPermissions);
+            .with_permission_mode(PermissionMode::BypassPermissions)
+            .with_tool_event_sender(events);
         agent.register_tool(Arc::new(FakeDiagnostics::gated(one_error(), &gate)));
         agent.set_diagnostics_tool(Some("mcp__lsp__get_diagnostics".to_string()));
         agent
             .prompt(&llm, "write it", &CancellationToken::new())
             .await
             .unwrap();
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].0, None);
+        assert!(said[0].1.ends_with("[rustc E0425]"), "{said:?}");
         let messages = scripted.messages.lock().unwrap();
         let told = |request: &[Message]| {
             request.iter().any(|m| {
@@ -3182,7 +3332,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|e: &crate::agent_loop::types::ToolEvent| e.id().to_string())
+            .filter_map(|e: &crate::agent_loop::types::ToolEvent| e.id().map(str::to_string))
             .collect();
         assert!(ids.iter().any(|id| id == "tc-1"));
     }

@@ -97,13 +97,15 @@ Output piped to a file or another program stays byte-exact.
 | `tool_call_delta` | as a tool call starts: its id and name |
 | `tool_call` | the complete call: `arguments` and `status` (`pending` as it runs, `failed` when refused, or the result's own status for a repeat of a call in the same step, which shares its result) |
 | `tool_result` | each call's result |
+| `language_server` | what the language server said of a file the agent changed, as the model hears it (`text`): with the `id` of the call whose result carries it, or without one when a note to the next request carries it (see [Tools](tools.md#files)) |
 | `retry`, `compaction`, `stop` | when they happen |
 | `cache_missing` | when the provider's prompt cache has missed three requests in a row (`requests`, the last one's `read_share` and `prompt_tokens`); see `/usage` |
 | `response_id`, `usage` | at the end of the prompt |
 | `approval_request` | a call that needs approval (`tool`, `arguments`, `reason`), without `--yes` |
 | `question` | a question the model asks you |
 
-A sub-agent's calls are `tool_call` and `tool_result` events too, each with the
+A sub-agent's calls are `tool_call` and `tool_result` events too, and what the
+language server says of its changes `language_server` events, each with the
 sub-agent's `agent_id`. `usage` sums the tokens of every model step the prompt
 took, its sub-agents' steps and the goal judge's checks included (a background
 sub-agent's count in the prompt during which it spent them); it is the same

@@ -203,6 +203,9 @@ fn emit_tool_event(printer: &mut JsonPrinter, event: ToolEvent, agent_id: Option
                 agent_id,
             });
         }
+        ToolEvent::LanguageServer { id, text } => {
+            printer.emit(JsonEvent::LanguageServer { id, text, agent_id });
+        }
         ToolEvent::Progress { .. } => {}
     }
 }
@@ -350,6 +353,17 @@ enum JsonEvent {
         output: Vec<ContentPart>,
         is_error: bool,
         /// The sub-agent whose call it is; absent for the session's own.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+    },
+    /// What the language server said of files the agent changed, as the
+    /// model hears it: with the result of the call `id` names, or, without
+    /// one, in a note the next request carries.
+    LanguageServer {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        text: String,
+        /// The sub-agent whose change it is; absent for the session's own.
         #[serde(skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
     },
@@ -558,6 +572,12 @@ fn print_tool_event(streams: &mut TerminalStreams, sink: &mut dyn Sink, event: T
             sink.out(&out);
             sink.err(&err);
             sink.out(&status_line(streams, &id, status));
+        }
+        ToolEvent::LanguageServer { text, .. } => {
+            for line in text.lines() {
+                let line = streams.stdout_line(&format!("[language server] {line}"));
+                sink.out(&format!("{line}\n"));
+            }
         }
     }
 }
@@ -1056,6 +1076,54 @@ mod tests {
         assert_eq!(evicted["phase"], "evicted");
         assert_eq!(evicted["removed"], 4);
         assert_eq!(evicted["reason"], "empty summary");
+    }
+
+    /// What the language server said is a `language_server` event: with the
+    /// id of the call whose result carries it, or without one for a note of
+    /// its own, and a sub-agent's with its `agent_id`.
+    #[test]
+    fn the_language_server_event_is_machine_readable() {
+        let with_result = serde_json::to_value(JsonEvent::LanguageServer {
+            id: Some("tc-1".into()),
+            text: "The language server reports 1 new error in a.rs as it is now:\na.rs:1:1: broken"
+                .into(),
+            agent_id: None,
+        })
+        .unwrap();
+        assert_eq!(
+            with_result,
+            serde_json::json!({
+                "type": "language_server",
+                "id": "tc-1",
+                "text": "The language server reports 1 new error in a.rs as it is now:\na.rs:1:1: broken",
+            })
+        );
+        let note = serde_json::to_value(JsonEvent::LanguageServer {
+            id: None,
+            text: "The language server reports no new errors in a.rs now.".into(),
+            agent_id: Some("sub-1".into()),
+        })
+        .unwrap();
+        assert!(note.get("id").is_none(), "{note}");
+        assert_eq!(note["agent_id"], "sub-1");
+    }
+
+    /// The text printers show what the language server said, a line for
+    /// each of its lines.
+    #[test]
+    fn the_text_printers_show_what_the_language_server_said() {
+        let (mut printer, captured) = headless(false);
+        printer.print_tool_event(ToolEvent::LanguageServer {
+            id: None,
+            text: "The language server reports 1 error in a.rs as it is now:\na.rs:1:1: broken"
+                .into(),
+        });
+        drop(printer);
+        assert_eq!(
+            captured.stdout(),
+            "[language server] The language server reports 1 error in a.rs as it is now:\n\
+             [language server] a.rs:1:1: broken\n"
+        );
     }
 
     /// Asking for approval under `--stream-json` is an event like any other,

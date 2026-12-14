@@ -51,6 +51,11 @@ pub enum ToolEvent {
         result: ExecutableToolResult,
         status: ToolStatus,
     },
+    /// What the language server said of files the agent changed, as the
+    /// model hears it ([`crate::edit_checks`]): the words a call's result
+    /// carries, `id` naming the call, or a note the next request carries,
+    /// without one.
+    LanguageServer { id: Option<String>, text: String },
 }
 
 /// Sender callback used to surface tool lifecycle events to the UI.
@@ -157,11 +162,13 @@ pub trait UserInteraction: Send + Sync {
 }
 
 impl ToolEvent {
-    /// Return the tool-call id associated with this event.
+    /// The id of the tool call this event is about; `None` for what the
+    /// language server said in a note of its own.
     #[must_use]
-    pub fn id(&self) -> &str {
+    pub fn id(&self) -> Option<&str> {
         match self {
-            Self::Call { id, .. } | Self::Progress { id, .. } | Self::Result { id, .. } => id,
+            Self::Call { id, .. } | Self::Progress { id, .. } | Self::Result { id, .. } => Some(id),
+            Self::LanguageServer { id, .. } => id.as_deref(),
         }
     }
 }

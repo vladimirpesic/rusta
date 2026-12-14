@@ -237,8 +237,9 @@ tools are already held, and the first prompt of each conversation comes with a
 short reminder to start with them.
 
 Each file the agent changes with `write_file` or `edit_file` is checked with
-`get_diagnostics`, and its errors come with the call's result (see
-[Tools](tools.md#files)); `diagnostics_after_edit = false` turns that off.
+`get_diagnostics`, and the errors the change brought come with the call's
+result, those the file had before it only counted (see [Tools](tools.md#files));
+`diagnostics_after_edit = false` turns that off.
 
 Devscriptor runs one process per workspace. The injected `devscriptor mcp`
 relays to the workspace's `devscriptor serve`, one per workspace and database, and

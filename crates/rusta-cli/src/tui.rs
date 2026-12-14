@@ -1029,6 +1029,13 @@ impl App {
                 });
                 self.scroll_to_bottom();
             }
+            ToolEvent::LanguageServer { text, .. } => {
+                self.messages.push(ChatMessage {
+                    role: ChatRole::System,
+                    text: format!("[language server] {text}"),
+                });
+                self.scroll_to_bottom();
+            }
             ToolEvent::Progress {
                 stdout_chunk,
                 stderr_chunk,
