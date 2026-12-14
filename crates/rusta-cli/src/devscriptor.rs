@@ -461,9 +461,11 @@ const FINDING_CODE: &str = r#"## Finding code
 - `semantic_search` — a question in words ("where are shipping costs
   computed?"): matches by meaning and keywords, each with its file, its lines
   and its first lines, numbered as in the file; cite `file:line` from them.
-- `search_functions`, `search_classes` — a name or part of one (`discount`);
-  `fuzzy_search` when the spelling is unknown.
-- `get_file_context` — what a file holds. `get_entity_details` — an entity;
+- `search_functions` — a function's or method's name, or part of one
+  (`discount`); `search_classes` — a type's: a class, struct, interface, enum
+  or trait. `fuzzy_search` when the spelling is unknown.
+- `get_file_context` — a file's outline: each entity's lines, name and
+  signature; read the lines it gives. `get_entity_details` — an entity;
   `get_relationships` — what it calls, uses or inherits and what calls it, with
   the lines a call is made on: "who calls this, where?" with no language server.
 - `find_dead_code`, `analyze_complexity` — code-quality questions.
@@ -474,8 +476,10 @@ Lines in these results count from 1."#;
 const LANGUAGE_SERVERS: &str = r#"## Language servers
 `get_references`, `get_definition` and the other LSP tools ask the language
 server, which Devscriptor starts on first use; the first call can be slow, so
-do not retry it at once. They take a symbol `name`, resolved from the index —
-prefer it — or `file_path`, `line` and `character`, counted from 0.
+do not retry it at once. They take a symbol `name` — prefer it — qualified
+by its type or receiver when that tells it apart (`Cart.total`), with the
+`file_path` it is defined or used in; or `file_path`, `line` and `character`,
+counted from 0.
 Their results carry `cite`, `path:line:column` counted from 1: quote it as is.
 What the index adds that the server did not report, uses in `index_locations`
 and, for `get_incoming_calls`, in `index_calls`, calls with their callers, is
