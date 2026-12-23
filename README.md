@@ -152,6 +152,20 @@ cargo test --workspace
 See [CONTRIBUTING.md](CONTRIBUTING.md) for what a pull request passes, and
 [SECURITY.md](SECURITY.md) for reporting a vulnerability privately.
 
+## Sponsor
+
+Rusta is free software, funded by the people and companies who use it.
+Sponsorship is optional: it pays for maintenance, signed builds, CI and the
+benchmark runs, and it changes no license — GPL-3.0-only is the same for
+everyone, sponsor or not.
+
+- Monthly tiers from $5, and one-time sponsorships:
+  <https://github.com/sponsors/vladimirpesic>
+- Tiers, what the money funds and the corporate (invoiced) path:
+  <https://devscriptor.com/sponsor/>
+- Corporate sponsorship by email: <contact@devscriptor.com>
+- Sponsors are listed in [SPONSORS.md](SPONSORS.md), with their permission.
+
 ## License
 
 Copyright (C) 2026 Vladimir Pesic
