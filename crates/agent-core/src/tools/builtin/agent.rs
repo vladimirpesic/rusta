@@ -679,10 +679,13 @@ mod tests {
 
         /// Answers after `delay`, or waits for cancellation when `hang`, counts
         /// how many calls are in flight at once, and keeps the system prompt
-        /// of each call.
+        /// of each call. One made with `together` first waits for that many
+        /// calls to be in flight, so a test of overlap does not depend on how
+        /// fast its callers reach the call.
         struct PacedLlm {
             delay: Duration,
             hang: bool,
+            together: usize,
             in_flight: AtomicUsize,
             peak: AtomicUsize,
             prompts: Mutex<usize>,
@@ -691,9 +694,22 @@ mod tests {
 
         impl PacedLlm {
             fn new(delay: Duration, hang: bool) -> Arc<Self> {
+                Self::build(delay, hang, 0)
+            }
+
+            /// One that holds its answer until `together` calls are in flight
+            /// at once, or until ten seconds have passed — so a caller held
+            /// apart by a cap answers too, and the test fails on the peak it
+            /// records rather than hanging.
+            fn together(together: usize, delay: Duration) -> Arc<Self> {
+                Self::build(delay, false, together)
+            }
+
+            fn build(delay: Duration, hang: bool, together: usize) -> Arc<Self> {
                 Arc::new(Self {
                     delay,
                     hang,
+                    together,
                     in_flight: AtomicUsize::new(0),
                     peak: AtomicUsize::new(0),
                     prompts: Mutex::new(0),
@@ -724,6 +740,14 @@ mod tests {
                 }
                 let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak.fetch_max(now, Ordering::SeqCst);
+                if self.together > 0 {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                    while self.in_flight.load(Ordering::SeqCst) < self.together
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
                 let outcome = if self.hang {
                     cancel.cancelled().await;
                     Err(lm_bridge::errors::LlmError::Cancelled)
@@ -895,10 +919,18 @@ mod tests {
             let third = text.find(r#"item="three""#).unwrap();
             assert!(first < third, "results keep the members' order: {text}");
 
-            let uncapped = PacedLlm::new(Duration::from_millis(80), false);
+            // Uncapped, all three answer at once. They wait for one another at
+            // the call, so the overlap does not rest on the members reaching it
+            // within the delay — on a loaded runner the third one used to start
+            // late enough that two had answered before it arrived.
+            let uncapped = PacedLlm::together(3, Duration::from_millis(80));
             let ctx = ctx_with(uncapped.clone(), dir.path());
             swarm_on().execute(three, &ctx, "tc").await;
-            assert_eq!(uncapped.peak.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                uncapped.peak.load(Ordering::SeqCst),
+                3,
+                "all three members answer at once when no cap is set"
+            );
         }
 
         /// A swarm member resumed by id keeps its own type and item, and its
