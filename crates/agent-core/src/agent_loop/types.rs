@@ -763,167 +763,6 @@ fn canonicalize_existing(path: &std::path::Path) -> Result<std::path::PathBuf, s
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    fn ctx_with_allowed(allowed: Vec<std::path::PathBuf>) -> ExecutableToolContext {
-        let background = Arc::new(crate::background::BackgroundManager::new());
-        ExecutableToolContext {
-            depth: 0,
-            max_subagent_depth: crate::agent_loop::types::DEFAULT_MAX_SUBAGENT_DEPTH,
-            cwd: std::env::current_dir().unwrap(),
-            allowed_paths: allowed.into_iter().collect::<HashSet<_>>(),
-            todo_list: crate::TodoList::shared(),
-            tool_event_sender: None,
-            user_interaction: None,
-            search_url: None,
-            plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            permission_mode: crate::permissions::PermissionMode::Default,
-            llm: None,
-            vision_fallback: None,
-            web_search_client: None,
-            web_reader_client: None,
-            background: background.clone(),
-            goal_manager: std::sync::Arc::new(std::sync::Mutex::new(
-                crate::goal::GoalManager::new(),
-            )),
-            tool_disclosure: None,
-            stale_guard: Default::default(),
-            fork_source: Default::default(),
-            cron: Arc::new(crate::cron::CronManager::new()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn test_resolve_allows_cwd_relative_path() {
-        let ctx = ctx_with_allowed(Vec::new());
-        let result = ctx.resolve_allowed_path(std::path::Path::new("Cargo.toml"));
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_resolve_denies_path_outside_cwd() {
-        let ctx = ctx_with_allowed(Vec::new());
-        let result = ctx.resolve_allowed_path(std::path::Path::new("/etc/passwd"));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_resolve_allows_explicit_allowed_path() {
-        let outside = tempfile::tempdir().unwrap();
-        let file = outside.path().join("notes.txt");
-        std::fs::write(&file, "notes").unwrap();
-        let ctx = ctx_with_allowed(vec![outside.path().to_path_buf()]);
-        assert!(ctx.resolve_allowed_path(&file).is_ok());
-    }
-
-    #[test]
-    fn test_resolve_denies_traversal_above_cwd() {
-        let ctx = ctx_with_allowed(Vec::new());
-        let result = ctx.resolve_allowed_path(std::path::Path::new("../Cargo.toml"));
-        assert!(result.is_err());
-    }
-
-    /// A file in directories that do not exist yet — which `write_file`
-    /// creates — resolves to where it will land inside the workspace.
-    #[test]
-    fn a_file_in_a_new_directory_resolves_inside_the_workspace() {
-        let workspace = tempfile::tempdir().unwrap();
-        let ctx = ExecutableToolContext {
-            cwd: workspace.path().to_path_buf(),
-            ..Default::default()
-        };
-        let resolved = ctx
-            .resolve_allowed_path(std::path::Path::new("docs/guides/ONBOARDING.md"))
-            .unwrap();
-        assert_eq!(
-            resolved,
-            workspace
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join("docs/guides/ONBOARDING.md")
-        );
-    }
-
-    /// `..` past a directory that does not exist cannot be resolved, and
-    /// must not slip out of the workspace as written.
-    #[test]
-    fn a_new_directory_cannot_be_used_to_climb_out_of_the_workspace() {
-        let workspace = tempfile::tempdir().unwrap();
-        let ctx = ExecutableToolContext {
-            cwd: workspace.path().to_path_buf(),
-            ..Default::default()
-        };
-        for escape in ["new/../../outside.txt", "new/deeper/../../../outside.txt"] {
-            assert!(
-                ctx.resolve_allowed_path(std::path::Path::new(escape))
-                    .is_err(),
-                "{escape} must be refused"
-            );
-        }
-        let outside = ctx.resolve_allowed_path(&workspace.path().join("../elsewhere/new/file.txt"));
-        assert!(
-            outside.is_err(),
-            "a new directory outside the workspace stays outside"
-        );
-    }
-
-    /// Spill files are readable although they sit outside the allowed roots;
-    /// the rest of the filesystem stays off limits, and writes do not get the
-    /// exemption.
-    #[test]
-    fn spill_files_are_readable_but_not_writable() {
-        let workspace = tempfile::tempdir().unwrap();
-        let spill = tempfile::tempdir().unwrap();
-        let spill_file = spill.path().join("call_1.txt");
-        std::fs::write(&spill_file, "full output").unwrap();
-        let ctx = ExecutableToolContext {
-            cwd: workspace.path().to_path_buf(),
-            tool_output: crate::tool_output::ToolOutputPolicy::new(100, spill.path()),
-            ..Default::default()
-        };
-
-        let resolved = ctx.resolve_readable_path(&spill_file).unwrap();
-        assert_eq!(resolved, spill_file.canonicalize().unwrap());
-        assert!(ctx.resolve_allowed_path(&spill_file).is_err());
-        assert!(
-            ctx.resolve_readable_path(std::path::Path::new("/etc/passwd"))
-                .is_err()
-        );
-    }
-
-    /// The records file and blob directory are readable once named; a sibling
-    /// of the records file is not.
-    #[test]
-    fn readable_paths_cover_exactly_what_they_name() {
-        let workspace = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
-        let records = data.path().join("records.jsonl");
-        let blobs = data.path().join("blobs");
-        std::fs::write(&records, "{}").unwrap();
-        std::fs::create_dir_all(&blobs).unwrap();
-        std::fs::write(blobs.join("01ABC"), "blob").unwrap();
-        std::fs::write(data.path().join("records.jsonl.goals.json"), "{}").unwrap();
-        let ctx = ExecutableToolContext {
-            cwd: workspace.path().to_path_buf(),
-            readable_paths: vec![records.clone(), blobs.clone()],
-            ..Default::default()
-        };
-
-        assert!(ctx.resolve_readable_path(&records).is_ok());
-        assert!(ctx.resolve_readable_path(&blobs.join("01ABC")).is_ok());
-        assert!(
-            ctx.resolve_readable_path(&data.path().join("records.jsonl.goals.json"))
-                .is_err()
-        );
-        assert!(ctx.resolve_allowed_path(&records).is_err());
-    }
-}
-
 /// A tool that can be executed by the agent loop.
 #[async_trait]
 pub trait ExecutableTool: Send + Sync {
@@ -1100,5 +939,166 @@ impl StepResult {
     #[must_use]
     pub fn text(&self) -> String {
         self.message.text_content()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn ctx_with_allowed(allowed: Vec<std::path::PathBuf>) -> ExecutableToolContext {
+        let background = Arc::new(crate::background::BackgroundManager::new());
+        ExecutableToolContext {
+            depth: 0,
+            max_subagent_depth: crate::agent_loop::types::DEFAULT_MAX_SUBAGENT_DEPTH,
+            cwd: std::env::current_dir().unwrap(),
+            allowed_paths: allowed.into_iter().collect::<HashSet<_>>(),
+            todo_list: crate::TodoList::shared(),
+            tool_event_sender: None,
+            user_interaction: None,
+            search_url: None,
+            plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            permission_mode: crate::permissions::PermissionMode::Default,
+            llm: None,
+            vision_fallback: None,
+            web_search_client: None,
+            web_reader_client: None,
+            background: background.clone(),
+            goal_manager: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::goal::GoalManager::new(),
+            )),
+            tool_disclosure: None,
+            stale_guard: Default::default(),
+            fork_source: Default::default(),
+            cron: Arc::new(crate::cron::CronManager::new()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_resolve_allows_cwd_relative_path() {
+        let ctx = ctx_with_allowed(Vec::new());
+        let result = ctx.resolve_allowed_path(std::path::Path::new("Cargo.toml"));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_resolve_denies_path_outside_cwd() {
+        let ctx = ctx_with_allowed(Vec::new());
+        let result = ctx.resolve_allowed_path(std::path::Path::new("/etc/passwd"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_resolve_allows_explicit_allowed_path() {
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("notes.txt");
+        std::fs::write(&file, "notes").unwrap();
+        let ctx = ctx_with_allowed(vec![outside.path().to_path_buf()]);
+        assert!(ctx.resolve_allowed_path(&file).is_ok());
+    }
+
+    #[test]
+    fn test_resolve_denies_traversal_above_cwd() {
+        let ctx = ctx_with_allowed(Vec::new());
+        let result = ctx.resolve_allowed_path(std::path::Path::new("../Cargo.toml"));
+        assert!(result.is_err());
+    }
+
+    /// A file in directories that do not exist yet — which `write_file`
+    /// creates — resolves to where it will land inside the workspace.
+    #[test]
+    fn a_file_in_a_new_directory_resolves_inside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let ctx = ExecutableToolContext {
+            cwd: workspace.path().to_path_buf(),
+            ..Default::default()
+        };
+        let resolved = ctx
+            .resolve_allowed_path(std::path::Path::new("docs/guides/ONBOARDING.md"))
+            .unwrap();
+        assert_eq!(
+            resolved,
+            workspace
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("docs/guides/ONBOARDING.md")
+        );
+    }
+
+    /// `..` past a directory that does not exist cannot be resolved, and
+    /// must not slip out of the workspace as written.
+    #[test]
+    fn a_new_directory_cannot_be_used_to_climb_out_of_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let ctx = ExecutableToolContext {
+            cwd: workspace.path().to_path_buf(),
+            ..Default::default()
+        };
+        for escape in ["new/../../outside.txt", "new/deeper/../../../outside.txt"] {
+            assert!(
+                ctx.resolve_allowed_path(std::path::Path::new(escape))
+                    .is_err(),
+                "{escape} must be refused"
+            );
+        }
+        let outside = ctx.resolve_allowed_path(&workspace.path().join("../elsewhere/new/file.txt"));
+        assert!(
+            outside.is_err(),
+            "a new directory outside the workspace stays outside"
+        );
+    }
+
+    /// Spill files are readable although they sit outside the allowed roots;
+    /// the rest of the filesystem stays off limits, and writes do not get the
+    /// exemption.
+    #[test]
+    fn spill_files_are_readable_but_not_writable() {
+        let workspace = tempfile::tempdir().unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let spill_file = spill.path().join("call_1.txt");
+        std::fs::write(&spill_file, "full output").unwrap();
+        let ctx = ExecutableToolContext {
+            cwd: workspace.path().to_path_buf(),
+            tool_output: crate::tool_output::ToolOutputPolicy::new(100, spill.path()),
+            ..Default::default()
+        };
+
+        let resolved = ctx.resolve_readable_path(&spill_file).unwrap();
+        assert_eq!(resolved, spill_file.canonicalize().unwrap());
+        assert!(ctx.resolve_allowed_path(&spill_file).is_err());
+        assert!(
+            ctx.resolve_readable_path(std::path::Path::new("/etc/passwd"))
+                .is_err()
+        );
+    }
+
+    /// The records file and blob directory are readable once named; a sibling
+    /// of the records file is not.
+    #[test]
+    fn readable_paths_cover_exactly_what_they_name() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let records = data.path().join("records.jsonl");
+        let blobs = data.path().join("blobs");
+        std::fs::write(&records, "{}").unwrap();
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(blobs.join("01ABC"), "blob").unwrap();
+        std::fs::write(data.path().join("records.jsonl.goals.json"), "{}").unwrap();
+        let ctx = ExecutableToolContext {
+            cwd: workspace.path().to_path_buf(),
+            readable_paths: vec![records.clone(), blobs.clone()],
+            ..Default::default()
+        };
+
+        assert!(ctx.resolve_readable_path(&records).is_ok());
+        assert!(ctx.resolve_readable_path(&blobs.join("01ABC")).is_ok());
+        assert!(
+            ctx.resolve_readable_path(&data.path().join("records.jsonl.goals.json"))
+                .is_err()
+        );
+        assert!(ctx.resolve_allowed_path(&records).is_err());
     }
 }
