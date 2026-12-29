@@ -17,7 +17,8 @@ use crate::lossy_lines::LossyLines;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 /// The longest a foreground command may run.
 pub(crate) const MAX_TIMEOUT_SECONDS: u64 = 5 * 60;
-const DEFAULT_BACKGROUND_TIMEOUT_SECONDS: u64 = 10 * 60;
+/// The longest limit a call may set on a background command. Without one it
+/// runs until it exits or is stopped.
 const MAX_BACKGROUND_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
 /// Maximum bytes of combined stdout/stderr to capture before truncating.
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -32,7 +33,10 @@ impl BashTool {
         Self {
             tool: Tool::new(
                 "bash",
-                "Run a shell command. Use with care; destructive commands require approval.",
+                "Run a shell command. Use with care; destructive commands require approval. \
+                 For a server, a watcher, or a build or test run you need not wait for, set \
+                 run_in_background: the call returns a task id at once, the command runs until it \
+                 exits or is stopped, and you are told when it ends.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -44,10 +48,9 @@ impl BashTool {
                             "description": "Additional environment variables"
                         },
                         "cwd": { "type": "string", "description": "Working directory (default: agent cwd)" },
-                        "timeout": { "type": "integer", "description": "Timeout in seconds. Foreground default 60, max 300. Background default 600, max 86400. A foreground command that exceeds its timeout is moved to the background (not killed) unless auto_background_on_timeout is false." },
+                        "timeout": { "type": "integer", "description": "Timeout in seconds. Foreground: default 60, max 300; a command that exceeds it is moved to the background (not killed) unless auto_background_on_timeout is false. Background: no limit unless set, max 86400; a command that exceeds it is stopped." },
                         "run_in_background": { "type": "boolean", "description": "Run detached in the background and return a task id" },
                         "background": { "type": "boolean", "description": "Deprecated alias for run_in_background" },
-                        "disable_timeout": { "type": "boolean", "description": "Do not apply a timeout. Only applies when run_in_background is true." },
                         "auto_background_on_timeout": { "type": "boolean", "description": "When a foreground command exceeds its timeout, keep it running by moving it to the background and returning a task id instead of killing it (default true)." },
                         "description": { "type": "string", "description": "Short description of the background task (required when run_in_background is true)" }
                     },
@@ -110,10 +113,7 @@ impl ExecutableTool for BashTool {
             .and_then(|v| v.as_bool())
             .or_else(|| input.get("background").and_then(|v| v.as_bool()))
             .unwrap_or(false);
-        let disable_timeout = input
-            .get("disable_timeout")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let timeout = input.get("timeout").and_then(|v| v.as_u64());
         let auto_background_on_timeout = input
             .get("auto_background_on_timeout")
             .and_then(|v| v.as_bool())
@@ -130,12 +130,8 @@ impl ExecutableTool for BashTool {
                 );
             }
             let env = collect_env(&input);
-            let timeout = normalize_timeout(
-                input.get("timeout").and_then(|v| v.as_u64()),
-                true,
-                disable_timeout,
-            )
-            .map(Duration::from_secs);
+            let timeout =
+                timeout.map(|s| Duration::from_secs(s.min(MAX_BACKGROUND_TIMEOUT_SECONDS)));
             let id = ctx.background.spawn(command, cwd, env, timeout);
             return ExecutableToolResult::text(format!(
                 "task_id: {id}\n\
@@ -148,9 +144,9 @@ impl ExecutableTool for BashTool {
             ));
         }
 
-        let timeout_secs =
-            normalize_timeout(input.get("timeout").and_then(|v| v.as_u64()), false, false)
-                .expect("foreground timeout is always bounded");
+        let timeout_secs = timeout
+            .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
+            .min(MAX_TIMEOUT_SECONDS);
 
         let mut cmd = crate::child_env::command("sh");
         cmd.arg("-c").arg(command).current_dir(&cwd);
@@ -289,14 +285,13 @@ impl ExecutableTool for BashTool {
 
         if result.is_err() {
             // The foreground deadline fired. Rather than kill a command that may
-            // be mid-work, move the still-running process to the background under
-            // a fresh, longer deadline and hand back a task id.
+            // be mid-work, move the still-running process to the background,
+            // where it has no deadline, and hand back a task id.
             // Opt out with `auto_background_on_timeout: false`.
             if auto_background_on_timeout {
                 // The background task owns the command from here on.
                 group.disarm();
                 let description = command_summary(command);
-                let bg_timeout = Duration::from_secs(DEFAULT_BACKGROUND_TIMEOUT_SECONDS);
                 let id = ctx.background.adopt_child(
                     command,
                     cwd,
@@ -304,7 +299,6 @@ impl ExecutableTool for BashTool {
                     (stdout_lines, stderr_lines),
                     stdout_text,
                     stderr_text,
-                    Some(bg_timeout),
                 );
                 return ExecutableToolResult::text(format!(
                     "task_id: {id}\n\
@@ -394,27 +388,6 @@ fn resolve_cwd(input: &serde_json::Value, default: &std::path::Path) -> PathBuf 
         .map(std::path::PathBuf::from)
         .map(|p| if p.is_absolute() { p } else { default.join(p) })
         .unwrap_or_else(|| default.to_path_buf())
-}
-
-fn normalize_timeout(
-    timeout: Option<u64>,
-    is_background: bool,
-    disable_timeout: bool,
-) -> Option<u64> {
-    if is_background && disable_timeout {
-        return None;
-    }
-    let cap = if is_background {
-        MAX_BACKGROUND_TIMEOUT_SECONDS
-    } else {
-        MAX_TIMEOUT_SECONDS
-    };
-    let default = if is_background {
-        DEFAULT_BACKGROUND_TIMEOUT_SECONDS
-    } else {
-        DEFAULT_TIMEOUT_SECONDS
-    };
-    Some(timeout.unwrap_or(default).min(cap))
 }
 
 #[cfg(test)]
@@ -827,15 +800,5 @@ mod tests {
         }
         let output = c.background.output(task_id, 0, None).await.unwrap();
         assert!(output.contains("timed out"));
-    }
-
-    #[test]
-    fn test_normalize_timeout_caps_and_disable() {
-        assert_eq!(normalize_timeout(Some(10), false, false), Some(10));
-        assert_eq!(normalize_timeout(None, false, false), Some(60));
-        assert_eq!(normalize_timeout(Some(600), false, false), Some(300));
-        assert_eq!(normalize_timeout(None, true, false), Some(600));
-        assert_eq!(normalize_timeout(Some(100_000), true, false), Some(86_400));
-        assert_eq!(normalize_timeout(Some(100_000), true, true), None);
     }
 }

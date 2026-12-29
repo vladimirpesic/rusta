@@ -132,16 +132,18 @@ holds memory too: a line longer than 64 KiB — a command printing megabytes
 without a newline — is read in pieces of at most 64 KiB, cut between
 characters, each counted as it arrives.
 
-A foreground command that runs past its timeout is moved to the background, not
-killed: it keeps running under a fresh, longer deadline and the call returns a
-task id, so a slow build or a migration is never cut off mid-way. Set
-`auto_background_on_timeout: false` on the call to have it killed instead.
+A foreground command that runs past its timeout (60 seconds unless the call
+sets `timeout`, 300 at most) is moved to the background, not killed: it keeps
+running and the call returns a task id, so a slow build or a migration is never
+cut off mid-way. Set `auto_background_on_timeout: false` on the call to have it
+killed instead. A command in the background has no time limit, unless the call
+that started it there sets `timeout` (24 hours at most).
 
 Background tasks — commands run with `run_in_background`, and sub-agents — are
 listed with `task_list`, read with `task_output` and stopped with `task_stop`.
-Their completion is reported to the agent on its own. `wait_for` blocks inside
-the turn until a background task finishes, for when the next step needs that
-result:
+Their completion is reported to the agent on its own, with the exit code and,
+when it is at most 2 KiB, all they printed. `wait_for` blocks inside the turn
+until a background task finishes, for when the next step needs that result:
 
 - **`timeout`** is required, from 1 to 90 seconds; pick it from how long the task
   is expected to take, not the maximum. Running out of time is not an error: the

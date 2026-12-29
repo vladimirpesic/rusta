@@ -42,6 +42,9 @@ const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// Maximum combined stdout/stderr bytes to capture for a background shell task.
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const OUTPUT_TRUNCATION_MARKER: &str = "[Output truncated after 16 MiB]";
+/// The most output, in bytes, a completion notice carries whole. Of more, it
+/// gives the size: the agent reads what it needs with `task_output`.
+const NOTICE_OUTPUT_BYTES: usize = 2 * 1024;
 
 /// Lifecycle status of a background task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,10 +97,10 @@ pub struct BackgroundTask {
     pub kind: TaskKind,
     /// The handle that started it: the agent its completion is reported to.
     owner: u64,
-    /// Whether its completion notice has been posted. A task is settled for
-    /// [`BackgroundManager::wait_for`] only then, so a wait never reports a
-    /// task whose notice would still arrive afterwards.
-    notified: bool,
+    /// The place of its completion notice among all those posted, once it is.
+    /// A task is settled for [`BackgroundManager::wait_for`] only then, so a
+    /// wait never reports a task whose notice would still arrive afterwards.
+    notified: Option<u64>,
     stdout: VecDeque<String>,
     stderr: VecDeque<String>,
     pub stdout_path: PathBuf,
@@ -147,7 +150,7 @@ impl BackgroundTask {
             status: TaskStatus::Queued,
             kind,
             owner: env.owner,
-            notified: false,
+            notified: None,
             stdout: VecDeque::new(),
             stderr: VecDeque::new(),
             stdout_path: task_dir.join("stdout.txt"),
@@ -163,6 +166,59 @@ impl BackgroundTask {
         }
     }
 
+    /// The notice its agent gets when it has finished: how it ended, and what
+    /// it printed when that is short.
+    fn completion_notice(&self) -> String {
+        let severity = match self.status {
+            TaskStatus::Failed => "error",
+            TaskStatus::Stopped => "warning",
+            _ => "info",
+        };
+        let exit_code = self
+            .exit_code
+            .map(|code| format!("<exit_code>{code}</exit_code>\n"))
+            .unwrap_or_default();
+        let bytes = self.stdout_bytes + self.stderr_bytes;
+        let output = if bytes == 0 {
+            "<output_note>It printed nothing.</output_note>".to_string()
+        } else if let Some(output) = self.short_output() {
+            format!("<output>{}</output>", cdata(&output))
+        } else {
+            format!(
+                "<output_note>It printed {bytes} bytes: read them with `task_output`.</output_note>"
+            )
+        };
+        format!(
+            "<notification category=\"task\" source_kind=\"background_task\" \
+             severity=\"{severity}\" title=\"Background task {} {}\">\n\
+             <body>{}</body>\n{exit_code}{output}\n</notification>",
+            self.id,
+            self.status,
+            cdata(&self.command),
+        )
+    }
+
+    /// All the task printed, unless it is more than a notice carries or the
+    /// lines in memory are not all of them.
+    fn short_output(&self) -> Option<String> {
+        let bytes = self.stdout_bytes + self.stderr_bytes;
+        let in_memory: usize = self
+            .stdout
+            .iter()
+            .chain(&self.stderr)
+            .map(|line| line.len() + 1)
+            .sum();
+        if bytes > NOTICE_OUTPUT_BYTES || in_memory != bytes {
+            return None;
+        }
+        let mut lines: Vec<&str> = self.stdout.iter().map(String::as_str).collect();
+        if !self.stderr.is_empty() {
+            lines.push("STDERR:");
+            lines.extend(self.stderr.iter().map(String::as_str));
+        }
+        Some(lines.join("\n"))
+    }
+
     /// Return a short single-line summary suitable for `task_list`.
     pub fn summary(&self) -> String {
         format!(
@@ -173,6 +229,11 @@ impl BackgroundTask {
             self.cwd.display()
         )
     }
+}
+
+/// `text` as an XML CDATA section, which ends only where it is meant to.
+fn cdata(text: &str) -> String {
+    format!("<![CDATA[{}]]>", text.replace("]]>", "]]]]><![CDATA[>"))
 }
 
 /// A task's completion notice, waiting for the agent that owns the task.
@@ -331,6 +392,17 @@ impl BackgroundManager {
         }
     }
 
+    /// What the future running a task needs to report its end.
+    fn announcer(&self) -> Announcer {
+        Announcer {
+            tasks: self.tasks.clone(),
+            completion_markers: self.completion_markers.clone(),
+            finished: self.finished.clone(),
+            max_tracked_tasks: self.max_tracked_tasks,
+            user_hooks: self.user_hooks.lock_or_recover().clone(),
+        }
+    }
+
     /// Fire the TaskStarted event for a new background task.
     fn fire_task_started(&self, id: &str, description: &str, kind: &str) {
         let hooks = self.user_hooks.lock_or_recover().clone();
@@ -465,7 +537,7 @@ impl BackgroundManager {
                 None => {
                     let mut running: Vec<&BackgroundTask> = tasks
                         .values()
-                        .filter(|t| t.owner == self.owner && !t.notified)
+                        .filter(|t| t.owner == self.owner && t.notified.is_none())
                         .collect();
                     running.sort_by_key(|t| t.seq);
                     running.iter().map(|t| t.id.clone()).collect()
@@ -518,7 +590,7 @@ impl BackgroundManager {
             let tasks = self.tasks.lock_or_recover();
             for id in &watched {
                 match tasks.get(id) {
-                    Some(task) if task.notified => outcome.finished.push(FinishedTask {
+                    Some(task) if task.notified.is_some() => outcome.finished.push(FinishedTask {
                         id: id.clone(),
                         status: task.status,
                         exit_code: task.exit_code,
@@ -539,7 +611,7 @@ impl BackgroundManager {
     fn any_settled(&self, ids: &[String]) -> bool {
         let tasks = self.tasks.lock_or_recover();
         ids.iter()
-            .any(|id| tasks.get(id).is_none_or(|task| task.notified))
+            .any(|id| tasks.get(id).is_none_or(|task| task.notified.is_some()))
     }
 
     /// Number of sub-agent tasks that have not yet reached a terminal state.
@@ -603,10 +675,7 @@ impl BackgroundManager {
 
         let tasks = self.tasks.clone();
         let semaphore = self.semaphore.clone();
-        let completion_markers = self.completion_markers.clone();
-        let finished = self.finished.clone();
-        let max_tracked_tasks = self.max_tracked_tasks;
-        let user_hooks = self.user_hooks.lock_or_recover().clone();
+        let announcer = self.announcer();
         let id_spawn = id.clone();
         tokio::spawn(async move {
             let sem = {
@@ -654,14 +723,7 @@ impl BackgroundManager {
                     set_status(&tasks, &id_spawn, TaskStatus::Failed);
                 }
             }
-            prune_terminal_tasks(&tasks, max_tracked_tasks);
-            notify_completion(
-                &tasks,
-                &completion_markers,
-                &finished,
-                &id_spawn,
-                user_hooks.as_ref(),
-            );
+            announcer.announce(&id_spawn);
         });
 
         id
@@ -702,10 +764,7 @@ impl BackgroundManager {
 
         let tasks = self.tasks.clone();
         let semaphore = self.semaphore.clone();
-        let completion_markers = self.completion_markers.clone();
-        let finished = self.finished.clone();
-        let max_tracked_tasks = self.max_tracked_tasks;
-        let user_hooks = self.user_hooks.lock_or_recover().clone();
+        let announcer = self.announcer();
         let id_spawn = id.clone();
         tokio::spawn(async move {
             let sem = {
@@ -725,17 +784,10 @@ impl BackgroundManager {
                 env,
                 cancel.clone(),
                 timeout,
-                max_tracked_tasks,
-                tasks.clone(),
+                tasks,
             )
             .await;
-            notify_completion(
-                &tasks,
-                &completion_markers,
-                &finished,
-                &id_spawn,
-                user_hooks.as_ref(),
-            );
+            announcer.announce(&id_spawn);
         });
 
         id
@@ -745,16 +797,14 @@ impl BackgroundManager {
     ///
     /// Used when a foreground `bash` command exceeds its timeout: rather than
     /// killing a process that may be mid-work (a slow build, a migration), the
-    /// live child is handed here to keep running under a fresh, longer
-    /// deadline. The process is *not* restarted, so its side effects never
-    /// repeat.
+    /// live child is handed here to keep running, without a deadline. The
+    /// process is *not* restarted, so its side effects never repeat.
     ///
     /// `child` must have had its `stdout`/`stderr` taken into `readers`;
     /// `seed_stdout`/`seed_stderr` carry the output already captured in the
     /// foreground so nothing is lost. Adopted tasks bypass the concurrency
     /// semaphore — the process is already running, so queuing it would only hide
     /// it, not stop it.
-    #[allow(clippy::too_many_arguments)]
     pub fn adopt_child(
         &self,
         command: impl Into<String>,
@@ -763,12 +813,12 @@ impl BackgroundManager {
         readers: AdoptedReaders,
         seed_stdout: String,
         seed_stderr: String,
-        timeout: Option<Duration>,
     ) -> String {
         let command = command.into();
         let seq = self.counter.fetch_add(1, Ordering::SeqCst);
         let id = format!("task-{seq}");
         let cancel = CancellationToken::new();
+        self.fire_task_started(&id, &command, "process");
 
         {
             let mut tasks = self.tasks.lock_or_recover();
@@ -787,10 +837,7 @@ impl BackgroundManager {
         }
 
         let tasks = self.tasks.clone();
-        let completion_markers = self.completion_markers.clone();
-        let finished = self.finished.clone();
-        let max_tracked_tasks = self.max_tracked_tasks;
-        let user_hooks = self.user_hooks.lock_or_recover().clone();
+        let announcer = self.announcer();
         let id_spawn = id.clone();
         tokio::spawn(async move {
             run_adopted_task(
@@ -800,18 +847,10 @@ impl BackgroundManager {
                 seed_stdout,
                 seed_stderr,
                 cancel,
-                timeout,
-                max_tracked_tasks,
-                tasks.clone(),
+                tasks,
             )
             .await;
-            notify_completion(
-                &tasks,
-                &completion_markers,
-                &finished,
-                &id_spawn,
-                user_hooks.as_ref(),
-            );
+            announcer.announce(&id_spawn);
         });
 
         id
@@ -943,7 +982,6 @@ impl Default for BackgroundManager {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_task(
     id: String,
     command: String,
@@ -951,7 +989,6 @@ async fn run_task(
     env: HashMap<String, String>,
     cancel: CancellationToken,
     timeout: Option<Duration>,
-    max_tracked_tasks: usize,
     tasks: Arc<Mutex<HashMap<String, BackgroundTask>>>,
 ) {
     let mut cmd = crate::child_env::command("sh");
@@ -981,7 +1018,6 @@ async fn run_task(
                 format!("spawn failed: {e}"),
                 &mut OutputFile::default(),
             );
-            prune_terminal_tasks(&tasks, max_tracked_tasks);
             return;
         }
     };
@@ -1021,14 +1057,11 @@ async fn run_task(
     drain_output(&tasks, &id, [stdout_handle, stderr_handle]).await;
     finalize_exit(&tasks, &id, status, &cancel).await;
     group.disarm();
-
-    prune_terminal_tasks(&tasks, max_tracked_tasks);
 }
 
 /// Manage a foreground command that was adopted into the background after its
 /// timeout fired. The child is already running; we seed its captured output,
-/// keep draining its live readers, and wait for it under a fresh deadline.
-#[allow(clippy::too_many_arguments)]
+/// keep draining its live readers, and wait for it to exit or be stopped.
 async fn run_adopted_task(
     id: String,
     mut child: Child,
@@ -1036,8 +1069,6 @@ async fn run_adopted_task(
     seed_stdout: String,
     seed_stderr: String,
     cancel: CancellationToken,
-    timeout: Option<Duration>,
-    max_tracked_tasks: usize,
     tasks: Arc<Mutex<HashMap<String, BackgroundTask>>>,
 ) {
     // Replay what the command already printed in the foreground.
@@ -1069,14 +1100,12 @@ async fn run_adopted_task(
         }
     });
 
-    let status = wait_or_stop(&mut child, &cancel, timeout, &tasks, &id).await;
+    let status = wait_or_stop(&mut child, &cancel, None, &tasks, &id).await;
 
     // As in `run_task`: the output is in before the task is marked finished.
     drain_output(&tasks, &id, [stdout_handle, stderr_handle]).await;
     finalize_exit(&tasks, &id, status, &cancel).await;
     group.disarm();
-
-    prune_terminal_tasks(&tasks, max_tracked_tasks);
 }
 
 /// Wait for a task's output `readers` to reach the end of their pipes, once
@@ -1270,130 +1299,105 @@ fn append_stderr(
     append_line(tasks, id, line, false, out);
 }
 
-/// Post a finished task's completion notice for the agent that started it,
-/// mark the task announced, and wake any [`BackgroundManager::wait_for`].
-fn notify_completion(
-    tasks: &Arc<Mutex<HashMap<String, BackgroundTask>>>,
-    completion_markers: &Arc<Mutex<Vec<CompletionMarker>>>,
-    finished: &Notify,
-    id: &str,
-    hooks: Option<&Arc<crate::user_hooks::UserHooks>>,
-) {
-    let notification = {
-        // The notice is posted and the task marked under the tasks lock, so a
-        // waiter that sees `notified` also finds the notice to take.
-        let mut tasks = tasks.lock_or_recover();
-        if let Some(task) = tasks.get_mut(id) {
-            let status = task.status;
-            tracing::info!("[background] task {id} finished with status {status}");
-            let severity = match status {
-                TaskStatus::Completed => "info",
-                TaskStatus::Failed => "error",
-                TaskStatus::Stopped => "warning",
-                _ => "info",
+/// Reports a task's end, held by the future that runs the task.
+struct Announcer {
+    tasks: Arc<Mutex<HashMap<String, BackgroundTask>>>,
+    completion_markers: Arc<Mutex<Vec<CompletionMarker>>>,
+    finished: Arc<Notify>,
+    max_tracked_tasks: usize,
+    user_hooks: Option<Arc<crate::user_hooks::UserHooks>>,
+}
+
+impl Announcer {
+    /// Post the finished task's completion notice for the agent that started
+    /// it, fire the Notification hook, wake any
+    /// [`BackgroundManager::wait_for`], and drop the tasks finished longest
+    /// ago that are over the limit.
+    fn announce(&self, id: &str) {
+        let (status, command) = {
+            // The notice is posted and the task marked under the tasks lock,
+            // so a waiter that sees `notified` also finds the notice to take.
+            let mut tasks = self.tasks.lock_or_recover();
+            let place = tasks
+                .values()
+                .filter_map(|task| task.notified)
+                .max()
+                .map_or(0, |last| last + 1);
+            let Some(task) = tasks.get_mut(id) else {
+                return;
             };
-            let text = format!(
-                r#"<notification category="task" source_kind="background_task" severity="{severity}" title="Background task {id} {status}"><body><![CDATA[{}]]></body></notification>"#,
-                task.command
+            tracing::info!(
+                "[background] task {id} finished with status {}",
+                task.status
             );
-            completion_markers.lock_or_recover().push(CompletionMarker {
-                owner: task.owner,
-                task_id: id.to_string(),
-                text,
-            });
-            task.notified = true;
-            status
-        } else {
+            self.completion_markers
+                .lock_or_recover()
+                .push(CompletionMarker {
+                    owner: task.owner,
+                    task_id: id.to_string(),
+                    text: task.completion_notice(),
+                });
+            task.notified = Some(place);
+            (task.status, task.command.clone())
+        };
+        self.fire_notification(id, status, command);
+        self.finished.notify_waiters();
+        prune_announced_tasks(&self.tasks, self.max_tracked_tasks);
+    }
+
+    /// Fire the Notification hook: the change the completion notice reports.
+    fn fire_notification(&self, id: &str, status: TaskStatus, command: String) {
+        let Some(hooks) = &self.user_hooks else {
             return;
-        }
-    };
-    // The Notification hook carries the same change a completion marker does.
-    if let Some(hooks) = hooks {
-        let notification_type = match notification {
+        };
+        let notification_type = match status {
             TaskStatus::Completed => "task.completed",
             TaskStatus::Failed => "task.failed",
             TaskStatus::Stopped => "task.stopped",
-            _ => return,
+            TaskStatus::Queued | TaskStatus::Running => return,
         };
-        let message = {
-            let tasks = tasks.lock_or_recover();
-            tasks.get(id).map(|task| task.command.clone())
-        };
-        let mut fields = serde_json::Map::new();
-        fields.insert(
-            "notification_type".to_string(),
-            serde_json::Value::String(notification_type.to_string()),
-        );
-        fields.insert(
-            "task_id".to_string(),
-            serde_json::Value::String(id.to_string()),
-        );
-        if let Some(message) = message {
-            fields.insert("message".to_string(), serde_json::Value::String(message));
-        }
+        let fields = [
+            ("notification_type", notification_type.to_string()),
+            ("task_id", id.to_string()),
+            ("message", command),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), serde_json::Value::String(value)))
+        .collect();
         hooks.fire_spawned(
             crate::user_hooks::UserHookEvent::Notification,
             notification_type.to_string(),
             fields,
         );
     }
-    finished.notify_waiters();
 }
 
-fn prune_terminal_tasks(
-    tasks: &Arc<Mutex<HashMap<String, BackgroundTask>>>,
-    max_tracked_tasks: usize,
-) {
+/// Drop the tasks announced longest ago, and their output files, until
+/// `max_tracked_tasks` announced ones are left (`0`: keep them all). A task
+/// still running, or whose end is not announced yet, neither counts nor goes.
+fn prune_announced_tasks(tasks: &Mutex<HashMap<String, BackgroundTask>>, max_tracked_tasks: usize) {
     if max_tracked_tasks == 0 {
         return;
     }
-
-    let ids_and_dirs: Vec<(String, PathBuf)> = {
-        let tasks = tasks.lock_or_recover();
-        let mut terminal: Vec<&BackgroundTask> =
-            tasks.values().filter(|t| t.status.is_terminal()).collect();
-        // The budget is over *terminal* tasks, which is what the cap documents
-        // and the only thing eviction can act on — a running task is not
-        // evictable, so counting it toward the budget only forces the eviction
-        // of a finished task that was still under the cap. Sizing `to_remove`
-        // from `tasks.len()` did exactly that: with four tasks spawned and one
-        // finished, it computed "remove 2", found one terminal task, and evicted
-        // it — so which tasks survived depended on the order they *completed*
-        // rather than the order they were created.
-        if terminal.len() <= max_tracked_tasks {
-            return;
-        }
-        // `created_at` is not a total order on a coarse clock; `seq` breaks ties
-        // by spawn order so eviction never depends on `HashMap` iteration order.
-        terminal.sort_by_key(|t| (t.created_at, t.seq));
-        let to_remove = terminal.len().saturating_sub(max_tracked_tasks);
-        terminal
-            .into_iter()
-            .take(to_remove)
-            .map(|t| {
-                let dir = t
-                    .stdout_path
-                    .parent()
-                    .unwrap_or(Path::new(""))
-                    .to_path_buf();
-                (t.id.clone(), dir)
-            })
+    let dirs: Vec<PathBuf> = {
+        let mut tasks = tasks.lock_or_recover();
+        let mut announced: Vec<(u64, String)> = tasks
+            .values()
+            .filter_map(|task| Some((task.notified?, task.id.clone())))
+            .collect();
+        announced.sort_unstable();
+        let excess = announced.len().saturating_sub(max_tracked_tasks);
+        announced
+            .iter()
+            .take(excess)
+            .filter_map(|(_, id)| tasks.remove(id))
+            .filter_map(|task| task.stdout_path.parent().map(Path::to_path_buf))
             .collect()
     };
-
-    {
-        let mut tasks = tasks.lock_or_recover();
-        for (id, _) in &ids_and_dirs {
-            tasks.remove(id);
-        }
-    }
-
-    for (_, dir) in ids_and_dirs {
-        if !dir.as_os_str().is_empty() {
-            tokio::spawn(async move {
-                let _ = tokio::fs::remove_dir_all(dir).await;
-            });
-        }
+    for dir in dirs {
+        tokio::spawn(async move {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        });
     }
 }
 
@@ -1692,6 +1696,44 @@ mod tests {
         assert!(manager.drain_completion_markers().is_empty());
     }
 
+    /// The notice tells how the task ended and carries short output whole; of
+    /// longer output it gives the size. Nothing a command or its output holds
+    /// ends the notice early.
+    #[tokio::test]
+    async fn a_completion_notice_carries_short_output_and_the_size_of_long() {
+        let (manager, _dir) = temp_manager();
+        let cwd = std::env::current_dir().unwrap();
+        let notices = [
+            (
+                "echo out; echo ']]>' >&2; exit 3",
+                "title=\"Background task task-1 failed\">\n\
+                 <body><![CDATA[echo out; echo ']]]]><![CDATA[>' >&2; exit 3]]></body>\n\
+                 <exit_code>3</exit_code>\n\
+                 <output><![CDATA[out\nSTDERR:\n]]]]><![CDATA[>]]></output>\n</notification>",
+            ),
+            (
+                "true",
+                "<exit_code>0</exit_code>\n\
+                 <output_note>It printed nothing.</output_note>\n</notification>",
+            ),
+            (
+                "seq 1000",
+                "<output_note>It printed 3893 bytes: read them with `task_output`.</output_note>\n\
+                 </notification>",
+            ),
+        ];
+        for (command, end) in notices {
+            manager.spawn(command, cwd.clone(), HashMap::new(), None);
+            wait_until("the completion notice", || {
+                manager.pending_completion_count() == 1
+            })
+            .await;
+            let notice = manager.drain_completion_markers().remove(0);
+            assert!(notice.starts_with("<notification category=\"task\""));
+            assert!(notice.ends_with(end), "{notice}");
+        }
+    }
+
     #[tokio::test]
     async fn test_memory_ring_buffer_caps() {
         let dir = tempfile::tempdir().unwrap();
@@ -1722,37 +1764,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager =
             BackgroundManager::with_data_dir(dir.path().to_path_buf()).with_max_tracked_tasks(2);
-        let ids: Vec<String> = (0..4)
-            .map(|i| {
-                manager.spawn(
-                    format!("echo task{i}"),
-                    std::env::current_dir().unwrap(),
-                    HashMap::new(),
-                    None,
-                )
-            })
-            .collect();
-
-        // Wait for each task to *settle* — terminal, or already evicted. Waiting
-        // only for `Completed` spun the full budget on tasks the cleanup had
-        // already removed, whose status is `None` and never becomes `Completed`.
-        for id in &ids {
-            wait_until("the task to settle", || {
-                manager.status(id).is_none_or(TaskStatus::is_terminal)
+        let cwd = std::env::current_dir().unwrap();
+        // The task started first finishes last.
+        let gate = dir.path().join("gate");
+        let first = manager.spawn(
+            format!("until [ -e {} ]; do sleep 0.05; done", gate.display()),
+            cwd.clone(),
+            HashMap::new(),
+            None,
+        );
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let id = manager.spawn(format!("echo task{i}"), cwd.clone(), HashMap::new(), None);
+            wait_until("the task's notice", || {
+                manager.pending_completion_count() == i + 1
             })
             .await;
+            ids.push(id);
         }
+        std::fs::write(&gate, "").unwrap();
+        wait_until("the first task's notice", || {
+            manager.pending_completion_count() == 4
+        })
+        .await;
+        wait_until("the cleanup", || manager.list().len() == 2).await;
 
-        // Only the two most recent terminal tasks should remain.
+        // The two that finished last remain, whenever they started.
+        assert!(manager.status(&first).is_some());
         assert!(manager.status(&ids[2]).is_some());
-        assert!(manager.status(&ids[3]).is_some());
-        assert!(manager.status(&ids[0]).is_none());
-        assert!(manager.status(&ids[1]).is_none());
 
         // Their on-disk task directories are removed too, by a background
         // deletion, so wait for it rather than race it: under load it can still
         // be pending when the tasks have already left the table.
         for id in &ids[..2] {
+            assert!(manager.status(id).is_none());
             let task_dir = dir.path().join("tasks").join(id);
             wait_until(&format!("{} to be removed", task_dir.display()), || {
                 !task_dir.exists()
