@@ -584,19 +584,21 @@ server needs (`Cargo.toml`, a `.csproj`, …). An empty search result with no
 /// workflow is in the system prompt, but a model weighs what comes with its
 /// task: with the guidance alone it mostly searched with `grep`. Every tool it
 /// names is read-only, so it holds for a read-only sub-agent too.
-pub fn reminder(server: &str, table: ToolTable) -> String {
+pub fn reminder(server: &str, table: ToolTable) -> agent_core::ToolsReminder {
     let load = match table {
         ToolTable::OnDemand => " Load them with `select_tools` first.",
         ToolTable::All | ToolTable::Preloaded => "",
     };
-    format!(
+    let first_tool = format!("mcp__{server}__semantic_search");
+    let text = format!(
         "<system-reminder>\nDevscriptor's code intelligence is connected to this workspace. To \
          find the code a task concerns, start with it rather than `grep`, `glob` or reading \
-         files: `mcp__{server}__semantic_search` for a question in words, \
+         files: `{first_tool}` for a question in words, \
          `mcp__{server}__search_functions` or `mcp__{server}__search_classes` for a name, \
          `mcp__{server}__get_file_context` for a file, `mcp__{server}__get_references` for a \
          symbol's uses. Then read what its results point to.{load}\n</system-reminder>"
-    )
+    );
+    agent_core::ToolsReminder { text, first_tool }
 }
 
 /// The guidance in both forms, and the reminder, for the session and its
@@ -1324,11 +1326,12 @@ mod tests {
     fn the_reminder_names_where_to_start() {
         let served = served_tools();
         for table in TABLES {
-            let text = reminder("code-intel", table);
+            let reminder = reminder("code-intel", table);
+            let text = &reminder.text;
             assert!(text.starts_with("<system-reminder>\n"), "{text}");
             assert!(text.ends_with("\n</system-reminder>"), "{text}");
             assert!(text.contains("rather than `grep`, `glob` or reading files"));
-            let named = named_tools(&text, "code-intel");
+            let named = named_tools(text, "code-intel");
             assert!(named.len() >= 5, "{named:?}");
             for name in &named {
                 assert!(
@@ -1342,7 +1345,7 @@ mod tests {
                 table == ToolTable::OnDemand,
                 "{table:?}"
             );
-            assert_eq!(subagent_guidance("code-intel", table).reminder, text);
+            assert_eq!(subagent_guidance("code-intel", table).reminder, reminder);
         }
     }
 

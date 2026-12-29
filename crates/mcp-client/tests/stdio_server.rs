@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agent_core::agent_loop::types::ExecutableToolContext;
-use mcp_client::McpServerConfig;
-use mcp_client::manager::{McpConnectionManager, McpEvent, McpStatus};
+use mcp_client::manager::{McpChanges, McpConnectionManager, McpEvent, McpStatus};
+use mcp_client::{McpDefaults, McpServerConfig};
 
 /// How long a fixture server may take to start and list its tools. Python
 /// starts slowly on a busy Windows runner, several tests' servers at once.
@@ -160,7 +160,8 @@ async fn test_stdio_mcp_server_survives_midsession_death() {
 
 /// A connection lost with a call under way: the server may have done the work
 /// already, so the call is not sent again unless the tool is declared
-/// read-only. Either way the server is connected again for the next call.
+/// read-only. Either way the server is connected again for the next call, and
+/// its tools stay on offer meanwhile.
 #[tokio::test]
 async fn a_call_cut_off_is_repeated_only_where_that_is_harmless() {
     let temp = tempfile::tempdir().unwrap();
@@ -171,7 +172,7 @@ async fn a_call_cut_off_is_repeated_only_where_that_is_harmless() {
         args: vec![script.to_string_lossy().to_string()],
         ..echo_config()
     };
-    let (manager, _events) = McpConnectionManager::new(vec![config], Default::default());
+    let (manager, mut events) = McpConnectionManager::new(vec![config], Default::default());
     manager.start_all().await;
     wait_connected(&manager, "vanishing").await;
     let server = manager.get("vanishing").expect("server handle missing");
@@ -202,7 +203,153 @@ async fn a_call_cut_off_is_repeated_only_where_that_is_harmless() {
     assert_eq!(result.expect("a read is repeated").text(), "call 2");
     assert_eq!(calls, 2);
 
+    let mut added = 0;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            McpEvent::ToolsAdded { tools, .. } => added += tools.len(),
+            McpEvent::ToolsRemoved { tools, .. } => panic!("removed {tools:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(added, 2, "each tool is offered once");
+
     manager.stop_all();
+}
+
+/// A message over the size limit fails the call it answers and no other.
+#[tokio::test]
+async fn a_message_over_the_limit_fails_its_call_alone() {
+    let defaults = McpDefaults {
+        max_stdio_message_bytes: std::num::NonZeroUsize::new(16 * 1024),
+        ..Default::default()
+    };
+    let (manager, _events) = McpConnectionManager::new(vec![echo_config()], defaults);
+    manager.start_all().await;
+    wait_connected(&manager, "echo").await;
+    let server = manager.get("echo").expect("echo server handle missing");
+    let echo = async |message: String| {
+        server
+            .call_tool("echo", Some(serde_json::json!({ "message": message })))
+            .await
+    };
+
+    let error = echo("x".repeat(20_000)).await.expect_err("it is too large");
+    assert!(error.to_string().contains("16384"), "{error}");
+    let after = echo("small".to_string()).await.expect("still connected");
+    assert!(after.text().contains("small"), "{}", after.text());
+
+    manager.stop_all();
+}
+
+/// A changed configuration reaches the running servers: one taken out of it
+/// is stopped, a new one started, a changed one restarted, and the rest are
+/// left as they are.
+#[tokio::test]
+async fn a_changed_configuration_is_applied_to_running_servers() {
+    let named = |name: &str| McpServerConfig {
+        name: name.to_string(),
+        ..echo_config()
+    };
+    let (manager, mut events) = McpConnectionManager::new(
+        vec![named("kept"), named("changed"), named("dropped")],
+        Default::default(),
+    );
+    manager.start_all().await;
+    for name in ["kept", "changed", "dropped"] {
+        wait_connected(&manager, name).await;
+    }
+    let before = |name: &str| manager.get(name).expect("a running server");
+    let (kept, changed, dropped) = (before("kept"), before("changed"), before("dropped"));
+    while events.try_recv().is_ok() {}
+
+    let configs = vec![
+        named("new"),
+        McpServerConfig {
+            tool_timeout_ms: Some(6_000),
+            ..named("changed")
+        },
+        named("kept"),
+    ];
+    let changes = manager.apply(configs.clone(), Default::default()).await;
+    assert_eq!(
+        changes,
+        McpChanges {
+            added: vec!["new".to_string()],
+            restarted: vec!["changed".to_string()],
+            removed: vec!["dropped".to_string()],
+        }
+    );
+    for name in ["new", "changed", "kept"] {
+        wait_connected(&manager, name).await;
+    }
+    let names: Vec<String> = manager.statuses().await.into_iter().map(|s| s.0).collect();
+    assert_eq!(names, ["new", "changed", "kept"]);
+    assert!(std::sync::Arc::ptr_eq(&kept, &before("kept")));
+    assert!(!std::sync::Arc::ptr_eq(&changed, &before("changed")));
+
+    // The tools of the stopped ones went before any new ones came.
+    let mut log = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            McpEvent::ToolsAdded { server, .. } => log.push(format!("+{server}")),
+            McpEvent::ToolsRemoved { server, .. } => log.push(format!("-{server}")),
+            _ => {}
+        }
+    }
+    let (mut removed, mut added) = (log.clone(), log.split_off(2));
+    removed.truncate(2);
+    removed.sort();
+    added.sort();
+    assert_eq!(removed, ["-changed", "-dropped"]);
+    assert_eq!(added, ["+changed", "+new"]);
+
+    let error = dropped
+        .call_tool("echo", Some(serde_json::json!({"message": "late"})))
+        .await
+        .expect_err("the server is gone");
+    assert!(
+        error.to_string().contains("taken out of the configuration"),
+        "{error}"
+    );
+    assert!(manager.apply(configs, Default::default()).await.is_empty());
+
+    manager.stop_all();
+}
+
+/// A server is stopped with what it started, before a new one takes its place.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_is_stopped_with_what_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pid");
+    let config = McpServerConfig {
+        command: Some("sh".to_string()),
+        args: vec![
+            "-c".to_string(),
+            format!(
+                "sleep 300 > /dev/null 2>&1 & echo $! > {}; exec python3 {}",
+                file.display(),
+                echo_server_path().display()
+            ),
+        ],
+        ..echo_config()
+    };
+    let (manager, _events) = McpConnectionManager::new(vec![config], Default::default());
+    manager.start_all().await;
+    wait_connected(&manager, "echo").await;
+    let pid = std::fs::read_to_string(&file).unwrap().trim().to_string();
+    let running = || {
+        let state = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .expect("ps runs");
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_string();
+        !state.is_empty() && !state.starts_with('Z')
+    };
+    assert!(running());
+
+    manager.apply(Vec::new(), Default::default()).await;
+    assert!(!running(), "the server's child outlived it");
 }
 
 /// An MCP server reports a *tool* failure by setting `isError` on an otherwise
@@ -352,11 +499,10 @@ async fn tools_are_deferred_by_size_unless_configured() {
 }
 
 /// A deferred server's `preload` tools are announced with the others and
-/// named as preloaded, as the tool table names them; a name the server does
-/// not list is skipped. A server whose tools are inline preloads nothing,
-/// since they are all in the table already.
+/// named as belonging in the tool table, as it names them; a name the server
+/// does not list is skipped. Every tool of a server kept inline belongs there.
 #[tokio::test]
-async fn a_deferred_server_names_its_preloaded_tools() {
+async fn a_server_names_its_tools_that_belong_in_the_table() {
     use mcp_client::manager::McpEvent;
 
     async fn added(config: McpServerConfig) -> (usize, bool, Vec<String>) {
@@ -371,11 +517,11 @@ async fn a_deferred_server_names_its_preloaded_tools() {
             if let McpEvent::ToolsAdded {
                 tools,
                 deferred,
-                preloaded,
+                in_table,
                 ..
             } = event
             {
-                break (tools.len(), deferred, preloaded);
+                break (tools.len(), deferred, in_table);
             }
         };
         manager.stop_all();
@@ -384,17 +530,17 @@ async fn a_deferred_server_names_its_preloaded_tools() {
 
     let mut preloading = echo_config();
     preloading.preload = Some(vec!["cwd".into(), "echo".into(), "not_served".into()]);
-    let (count, deferred, mut preloaded) = added(preloading.clone()).await;
-    preloaded.sort();
+    let (count, deferred, mut in_table) = added(preloading.clone()).await;
+    in_table.sort();
     assert_eq!(count, 11, "every tool is announced");
     assert!(deferred);
-    assert_eq!(preloaded, ["mcp__echo__cwd", "mcp__echo__echo"]);
+    assert_eq!(in_table, ["mcp__echo__cwd", "mcp__echo__echo"]);
 
     preloading.deferred = Some(false);
-    let (count, deferred, preloaded) = added(preloading).await;
+    let (count, deferred, in_table) = added(preloading).await;
     assert_eq!(count, 11);
     assert!(!deferred);
-    assert!(preloaded.is_empty(), "{preloaded:?}");
+    assert_eq!(in_table.len(), 11);
 }
 
 /// A server running `script` from the fixtures, named `name`.

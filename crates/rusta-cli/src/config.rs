@@ -288,6 +288,12 @@ impl Config {
         if let Some(deferred) = env("RUSTA_MCP_DEFAULT_DEFERRED").and_then(|v| parse_bool(&v)) {
             self.mcp.default_deferred = Some(deferred);
         }
+        if let Some(bytes) = env("RUSTA_MCP_MAX_STDIO_MESSAGE_BYTES").and_then(|v| v.parse().ok()) {
+            self.mcp.max_stdio_message_bytes = Some(bytes);
+        }
+        if let Some(ms) = env("RUSTA_MCP_STARTUP_WAIT_MS").and_then(|v| v.parse().ok()) {
+            self.mcp.startup_wait_ms = Some(ms);
+        }
     }
 
     /// Fill in the timeouts of every server that did not name its own.
@@ -478,6 +484,11 @@ impl Config {
         );
         overlay_opt(&mut self.mcp.tool_timeout_ms, higher.mcp.tool_timeout_ms);
         overlay_opt(&mut self.mcp.default_deferred, higher.mcp.default_deferred);
+        overlay_opt(
+            &mut self.mcp.max_stdio_message_bytes,
+            higher.mcp.max_stdio_message_bytes,
+        );
+        overlay_opt(&mut self.mcp.startup_wait_ms, higher.mcp.startup_wait_ms);
         // The pool replaces wholesale rather than merging entry by entry: a
         // project that defines its own routing means *that* routing, and half of
         // it inherited from the user config would be neither.

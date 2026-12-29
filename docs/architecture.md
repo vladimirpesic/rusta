@@ -33,8 +33,9 @@ crates/
   background tasks, sub-agents and profiles, scheduled prompts, goals, user
   hooks, and the JSONL records a session is persisted in.
 - **`mcp-client`** connects to MCP servers over stdio or streamable HTTP/SSE,
-  keeps them connected, adapts their tools into the agent's tool interface
-  (names, schemas, results, argument aliases), and runs OAuth sign-ins.
+  keeps them connected and in line with the config, adapts their tools into the
+  agent's tool interface (names, schemas, results, argument aliases), and runs
+  OAuth sign-ins.
 - **`rusta-cli`** is the binary: argument and config handling, workspace trust,
   the endpoint table, the headless, REPL and TUI front-ends, slash commands,
   `init` and `doctor`, Devscriptor discovery, the providers' native web and

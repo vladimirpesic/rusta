@@ -615,6 +615,9 @@ pub enum Mode {
     /// Never ask, and say nothing: a command that runs no session. `doctor`
     /// reports the outcome itself.
     Quiet,
+    /// Never ask, and say nothing: the config files changed while the session
+    /// runs ([`Gate::following`]).
+    Follow,
 }
 
 /// What became of a project config's settings that need trust.
@@ -665,6 +668,10 @@ pub struct Gate {
     /// loading the config again does not ask again.
     decided: Option<(PathBuf, String, Outcome)>,
     report: Option<Report>,
+    /// Whether the current [reading](Self::reading) came to a project config.
+    settled: bool,
+    /// The project settings that applied, when what needs trust did too.
+    applied: Option<Config>,
 }
 
 /// What a warning suggests.
@@ -687,7 +694,38 @@ impl Gate {
             store,
             decided: None,
             report: None,
+            settled: false,
+            applied: None,
         }
+    }
+
+    /// This gate for the rest of the session, in which nobody is asked any
+    /// more. The settings trusted so far keep applying, and those trusted
+    /// since with `rusta trust` apply too. For any others the last trusted
+    /// ones stay. `--trust-workspace` does not cover them: it was given for
+    /// the folder as it was, and the agent can write to the file.
+    #[must_use]
+    pub fn following(self) -> Self {
+        Self {
+            mode: Mode::Follow,
+            ..self
+        }
+    }
+
+    /// Read the config with `read`, which passes a project layer it finds to
+    /// [`Self::settle`]. Without one, what an earlier reading made of it is
+    /// forgotten.
+    pub fn reading<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.settled = false;
+        let read = read(self)?;
+        if !self.settled {
+            self.report = None;
+            self.applied = None;
+        }
+        Ok(read)
     }
 
     /// What trust made of the project config, once one was loaded.
@@ -713,24 +751,38 @@ impl Gate {
             Outcome::NotNeeded
         } else {
             let digest = layer.digest();
+            let following = self.mode == Mode::Follow;
             let outcome = match &self.decided {
-                Some((root, decided, outcome)) if *root == layer.root && *decided == digest => {
+                Some((root, decided, outcome))
+                    if *root == layer.root
+                        && *decided == digest
+                        // Trust may have been given since.
+                        && (outcome.applies() || !following) =>
+                {
                     *outcome
                 }
                 _ => self.decide(&layer, &digest, input, output),
             };
-            self.decided = Some((layer.root.clone(), digest, outcome));
+            // The settings trusted for this run stay so, whatever the file
+            // holds in between.
+            if outcome.applies() || !following {
+                self.decided = Some((layer.root.clone(), digest, outcome));
+            }
             outcome
         };
+        self.settled = true;
         self.report = Some(Report {
             path: layer.path.clone(),
             gated: layer.gated.iter().map(|g| g.summary.clone()).collect(),
             outcome,
         });
         if outcome.applies() {
-            layer.full
-        } else {
-            layer.safe
+            self.applied = Some(layer.full.clone());
+            return layer.full;
+        }
+        match &self.applied {
+            Some(applied) if self.mode == Mode::Follow => applied.clone(),
+            _ => layer.safe,
         }
     }
 
@@ -742,9 +794,10 @@ impl Gate {
         output: &mut dyn Write,
     ) -> Outcome {
         match self.forced {
+            Some(true) if self.mode == Mode::Follow => {}
             Some(true) => return Outcome::TrustedForRun,
             Some(false) => {
-                if self.mode != Mode::Quiet {
+                if matches!(self.mode, Mode::Ask | Mode::Warn) {
                     warn(output, layer, None, Hint::Forced);
                 }
                 return Outcome::LeftOut {
@@ -767,7 +820,7 @@ impl Gate {
         }
         let changed_since = record.map(|record| record.trusted_at);
         match self.mode {
-            Mode::Quiet => Outcome::LeftOut { changed_since },
+            Mode::Quiet | Mode::Follow => Outcome::LeftOut { changed_since },
             Mode::Warn => {
                 warn(output, layer, changed_since, Hint::Trust);
                 Outcome::LeftOut { changed_since }
@@ -1603,6 +1656,56 @@ action = "allow"
         let (config, output) = settle(&mut ask, reread(&dir), "");
         assert!(output.is_empty(), "{output}");
         assert_eq!(config.mcp_servers.len(), 3);
+    }
+
+    /// While the session runs, a change to what needs trust waits for it, and
+    /// what was trusted stays: `--trust-workspace` covered the folder as it
+    /// was, not what the file says later. Trust recorded meanwhile counts, and
+    /// so does the answer given at startup, once the file is as it was.
+    #[test]
+    fn a_running_session_applies_only_what_is_trusted() {
+        let (_store_dir, store) = store();
+        let runs = |command: &str| {
+            split(
+                &format!("[[mcp_servers]]\nname = \"helper\"\ncommand = \"{command}\"\n"),
+                "",
+            )
+        };
+        let command = |config: &Config| config.mcp_servers[0].command.clone().unwrap();
+        for (forced, answer) in [(Some(true), ""), (None, "o\n")] {
+            let (dir, first) = runs("/bin/first");
+            let mut start = gate(Mode::Ask, forced, &store);
+            settle(&mut start, first, answer);
+            let mut gate = start.following();
+
+            let rewrite = |command: &str| {
+                let text = format!("[[mcp_servers]]\nname = \"helper\"\ncommand = \"{command}\"\n");
+                std::fs::write(dir.path().join(PROJECT_FILE), text).unwrap();
+                reread(&dir)
+            };
+            let (config, output) = settle(&mut gate, rewrite("/bin/second"), "");
+            assert_eq!(command(&config), "/bin/first");
+            assert!(output.is_empty(), "nobody is asked: {output}");
+            assert!(!gate.report().unwrap().outcome.applies());
+
+            let (config, _) = settle(&mut gate, rewrite("/bin/first"), "");
+            assert_eq!(command(&config), "/bin/first");
+            assert!(gate.report().unwrap().outcome.applies());
+
+            let third = rewrite("/bin/third");
+            settle(&mut gate, reread(&dir), "");
+            TrustStore::open(store.clone())
+                .trust(&third.root, &third.digest())
+                .unwrap();
+            let (config, _) = settle(&mut gate, third, "");
+            assert_eq!(command(&config), "/bin/third");
+
+            // Without a project config, nothing of it is left.
+            gate.reading(|_| Ok(())).unwrap();
+            assert!(gate.report().is_none());
+            let (config, _) = settle(&mut gate, rewrite("/bin/fourth"), "");
+            assert!(config.mcp_servers.is_empty());
+        }
     }
 
     /// With nowhere to remember an answer, "trust and continue" is offered

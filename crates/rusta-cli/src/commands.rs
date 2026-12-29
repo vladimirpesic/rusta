@@ -11,13 +11,13 @@ use agent_core::{
 use lm_bridge::provider::ThinkingConfig;
 use lm_bridge::providers::kimi_switch_rules::{ModelSwitchRule, ModelSwitchRules, SessionKind};
 
-use mcp_client::manager::McpConnectionManager;
 use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::{
     cli::Cli,
     config::{Config, expand_tilde},
+    mcp_session::McpSession,
     reload::{ReloadChanges, Snapshot},
     session_store::SessionStore,
     session_title::SessionTitle,
@@ -101,7 +101,7 @@ pub struct CommandContext {
     pub cli: Cli,
     pub config: Config,
     pub timeouts: lm_bridge::providers::openai_compat::HttpTimeouts,
-    pub mcp_manager: McpConnectionManager,
+    pub(crate) mcp: Arc<McpSession>,
     pub profile_registry: Arc<ProfileRegistry>,
     pub skill_registry: Arc<SkillRegistry>,
     /// The instruction files the system prompt was built from, with their
@@ -133,17 +133,24 @@ impl CommandContext {
         use lm_bridge::providers::openai_compat::{HttpTimeouts, OpenAiCompatProvider};
 
         let timeouts = HttpTimeouts::idle(std::time::Duration::from_secs(5));
+        let agent = Agent::new(dir.to_path_buf(), "sys");
+        let cli = Cli::parse_from(["rusta"]);
         let provider =
             OpenAiCompatProvider::new("openai", "test-model", "http://127.0.0.1:9", None, timeouts)
                 .expect("a provider for a local address");
         Self {
-            agent: Arc::new(Mutex::new(Agent::new(dir.to_path_buf(), "sys"))),
             llm: Arc::new(ProviderLlm::new(Box::new(provider))),
-            cli: Cli::parse_from(["rusta"]),
             config: Config::default(),
             timeouts,
-            // No servers, so the event receiver has nothing to deliver.
-            mcp_manager: McpConnectionManager::new(Vec::new(), Default::default()).0,
+            mcp: Arc::new(McpSession::new(
+                Vec::new(),
+                Default::default(),
+                crate::mcp_session::ServerSource::none(),
+                crate::trust::Gate::new(crate::trust::Mode::Quiet, None, None),
+                agent.tool_roster(),
+            )),
+            agent: Arc::new(Mutex::new(agent)),
+            cli,
             profile_registry: Arc::new(ProfileRegistry::with_builtin_profiles()),
             skill_registry: Arc::new(SkillRegistry::new()),
             instruction_files: Vec::new(),
@@ -819,7 +826,7 @@ async fn sync_native_tool_clients(ctx: &mut CommandContext, provider: &str) {
         &ctx.cli,
         provider,
         &ctx.config,
-        &ctx.mcp_manager,
+        ctx.mcp.manager(),
         ctx.timeouts,
     );
     let mut agent = ctx.agent.lock().await;
@@ -895,14 +902,16 @@ async fn list_tasks(ctx: &CommandContext) -> Result<String, String> {
 }
 
 async fn list_mcp(ctx: &CommandContext) -> Result<String, String> {
-    let statuses = ctx.mcp_manager.statuses().await;
-    if statuses.is_empty() {
-        return Ok("No MCP servers configured.".to_string());
-    }
-    let mut lines = vec!["MCP servers:".to_string()];
+    let statuses = ctx.mcp.manager().statuses().await;
+    let mut lines = if statuses.is_empty() {
+        vec!["No MCP servers configured.".to_string()]
+    } else {
+        vec!["MCP servers:".to_string()]
+    };
     for (name, status) in statuses {
         lines.push(format!("  {name}: {status:?}"));
     }
+    lines.extend(ctx.mcp.note().await);
     Ok(lines.join("\n"))
 }
 
@@ -945,9 +954,13 @@ async fn add_context_dir(ctx: &mut CommandContext, path: PathBuf) -> Result<Stri
     ))
 }
 
-/// `/reload`: read the profiles, skills and instruction files again, rebuild
-/// the system prompt from them, and tell the model what changed.
+/// `/reload`: read the profiles, skills, instruction files and MCP servers
+/// again, rebuild the system prompt from them, and tell the model what changed.
 async fn reload_context(ctx: &mut CommandContext) -> Result<String, String> {
+    // First, for the prompt's guidance on the servers.
+    let mcp = ctx.mcp.reload().await;
+    ctx.config.mcp_servers = mcp.servers;
+    ctx.config.mcp = mcp.defaults;
     let cwd = &ctx.cli.cwd;
     let profiles = crate::registries::load_profile_registry(cwd)
         .map_err(|e| format!("failed to reload profiles: {e}"))?;
@@ -997,7 +1010,9 @@ async fn reload_context(ctx: &mut CommandContext) -> Result<String, String> {
     }
     ctx.instruction_files = built.instruction_files;
 
-    let mut reply = "Reloaded profiles, skills, project context and the system prompt.".to_string();
+    let mut reply =
+        "Reloaded profiles, skills, project context, MCP servers and the system prompt."
+            .to_string();
     if changes.is_empty() {
         reply.push_str("\nNo instruction file, skill or sub-agent profile changed.");
     } else {
@@ -1005,6 +1020,13 @@ async fn reload_context(ctx: &mut CommandContext) -> Result<String, String> {
         if reminder.is_some() {
             reply.push_str("\nThe agent is told what changed with your next message.");
         }
+    }
+    if !mcp.changes.is_empty() {
+        let changes = crate::mcp_session::describe(&mcp.changes);
+        reply.push_str(&format!("\nMCP servers: {changes}."));
+    }
+    if let Some(note) = mcp.note {
+        reply.push_str(&format!("\n{note}"));
     }
     for warning in built.warnings {
         reply.push_str(&format!("\nWarning: {warning}"));
@@ -1096,7 +1118,7 @@ fn help_text() -> String {
   /goal create <objective> | pause | resume | cancel
   /skill <name> [key=value ...]     — invoke a reusable skill prompt
   /add-dir <path>                   — add allowed/context directory
-  /reload                           — reload profiles, skills and project context
+  /reload                           — reload profiles, skills, project context and MCP servers
   /title <name>                     — set session title
   /takeover                         — take the session over from another process that holds it
   /web <query>                      — run web search
@@ -1406,7 +1428,7 @@ mod tests {
         let reply = reload_context(&mut ctx).await.unwrap();
         assert_eq!(
             reply,
-            "Reloaded profiles, skills, project context and the system prompt.\n\
+            "Reloaded profiles, skills, project context, MCP servers and the system prompt.\n\
              No instruction file, skill or sub-agent profile changed."
         );
         assert_eq!(reload_reminders(&ctx).await.1, baseline);

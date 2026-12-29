@@ -6,6 +6,7 @@ Devscriptor is detected and connected automatically; other servers are listed
 in the config.
 
 - [Configuring servers](#configuring-servers)
+- [Starting and stopping](#starting-and-stopping)
 - [Tool names](#tool-names)
 - [On-demand loading](#on-demand-loading)
 - [Approvals](#approvals)
@@ -43,6 +44,45 @@ env = { API_TOKEN = "..." }          # only for this server's process
 Project servers in `.rusta.toml` start only in a trusted folder; see
 [Workspace trust](permissions.md#workspace-trust). `/mcp` lists the servers and
 their state, and `rusta doctor` checks that each one connects.
+
+## Starting and stopping
+
+An interactive session waits two seconds for its servers and then starts; the
+tools of a server that takes longer, such as an `npx` cold start, join when it is
+ready, in the middle of a turn too. A headless run waits until every server has
+connected or failed. `startup_wait_ms` under `[mcp]` (or
+`RUSTA_MCP_STARTUP_WAIT_MS`) sets the wait for both, and `0` does not wait. The
+session's start names the servers it does not wait for.
+
+The tools of a server that joins later go where they belong
+([On-demand loading](#on-demand-loading)), with one exception: once the
+conversation has begun, a small server's tools load on demand if the session has
+such tools already. Adding them to the tool table would make the model's
+provider process the whole conversation again instead of reading it from the
+prompt cache. `deferred = false` puts them in the table all the same.
+
+**Changing the configuration.** Rusta follows the config files while it runs, and
+`/reload` reads them at once. A server that is added starts, one whose entry
+changed is restarted, and one that is removed or `disabled` stops, with its
+tools; the others are left alone. A config that cannot be read changes nothing,
+and `/mcp` says so. Settings of a project's `.rusta.toml` that need trust apply
+once you have trusted them with `rusta trust`; until then, what was trusted
+before stays. The system prompt's guidance on Devscriptor follows with
+`/reload`.
+
+**A lost connection** is made again, after one second at first and up to thirty
+when it keeps failing. The server's tools stay on offer meanwhile, and a call
+waits for the connection; they go when it cannot be made.
+
+**Exit.** A spawned server runs in a process group of its own, so Ctrl+C in the
+terminal does not reach it. When Rusta exits it closes the server's input, which
+tells the server to end. On Linux and macOS, what still runs after a second, the
+processes the server started included, is sent SIGTERM.
+
+**Message size.** One message from a spawned server may be 32 MiB.
+`max_stdio_message_bytes` under `[mcp]` (or
+`RUSTA_MCP_MAX_STDIO_MESSAGE_BYTES`) sets another limit. A longer message fails
+the call it answers and leaves the connection up.
 
 ## Tool names
 

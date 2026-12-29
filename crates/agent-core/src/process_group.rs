@@ -91,6 +91,41 @@ impl KillOnDrop {
         Self(child.id())
     }
 
+    /// The same for the command `pid`, [isolated](isolate) and started by
+    /// someone else.
+    #[must_use]
+    pub fn of_pid(pid: u32) -> Self {
+        Self(Some(pid))
+    }
+
+    /// The command was told to end: give it, and what it started, `wait` to do
+    /// so, then ask what is left with SIGTERM. That is killed after `grace`;
+    /// with none, it is left to end by itself. On Windows, where nothing can
+    /// be asked, the tree is ended once `wait` has passed.
+    pub async fn finish(mut self, wait: Duration, grace: Option<Duration>) {
+        let Some(group) = self.0 else { return };
+        #[cfg(unix)]
+        {
+            let deadline = tokio::time::Instant::now() + wait;
+            while group_alive(group) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if group_alive(group) {
+                signal(group, Signal::TERM);
+                if let Some(grace) = grace {
+                    end_group(group, tokio::time::Instant::now() + grace).await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = grace;
+            tokio::time::sleep(wait).await;
+            kill_pid(group);
+        }
+        self.0 = None;
+    }
+
     /// The command went to an owner of its own: leave it alone.
     pub fn disarm(&mut self) {
         self.0 = None;

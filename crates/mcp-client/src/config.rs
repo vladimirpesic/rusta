@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use rmcp::model::ToolAnnotations;
 
 /// OAuth2 configuration for an MCP server.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 pub struct McpOAuthConfig {
     /// OAuth client identifier.
@@ -30,7 +31,7 @@ fn default_redirect_port() -> u16 {
 }
 
 /// Configuration for a single MCP server.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct McpServerConfig {
     /// Human-readable name for this server. Must be unique within a session.
     pub name: String,
@@ -163,8 +164,7 @@ impl McpServerConfig {
     ///
     /// The caller passes the global value in (rather than the server config
     /// carrying a resolved copy) so the decision is made at connect time, when
-    /// the tool count is known — and re-made on every reconnect, so a changed
-    /// default is picked up the next time the server connects.
+    /// the tool count is known — and re-made on every reconnect.
     #[must_use]
     pub fn defers_tools(&self, tool_count: usize, default_deferred: Option<bool>) -> bool {
         self.deferred
@@ -218,8 +218,8 @@ pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000;
 
 /// Global MCP defaults, applied to every server that did not set its own.
 ///
-/// Every field `None` means "change nothing", so an unconfigured Rusta keeps
-/// the built-in budgets and the size-based deferral rule exactly as before.
+/// Every field `None` means "change nothing": the built-in budgets and the
+/// size-based deferral rule.
 ///
 /// `default_deferred` is not filled into the server configs the way the
 /// timeouts are: the deferral decision needs the tool count, which only exists
@@ -235,7 +235,21 @@ pub struct McpDefaults {
     /// `deferred = false`; `Some(false)` keeps every server inline, above the
     /// [`DEFER_TOOL_THRESHOLD`] size rule included.
     pub default_deferred: Option<bool>,
+    /// The largest message a stdio server may send, in bytes
+    /// ([`DEFAULT_MAX_STDIO_MESSAGE_BYTES`] when unset). A larger one is
+    /// dropped as it is read, and the call it answers fails.
+    pub max_stdio_message_bytes: Option<NonZeroUsize>,
+    /// How long a session waits for its servers when it starts, in
+    /// milliseconds; 0 does not wait. The tools of a server that takes longer
+    /// join the session when it is ready. For the caller of
+    /// [`crate::manager::McpConnectionManager::start_all`] to apply.
+    pub startup_wait_ms: Option<u64>,
 }
+
+/// The largest message a stdio server may send unless configured otherwise:
+/// 32 MiB, room for a few screenshots. Without a limit, a server that never
+/// ends its line fills the memory.
+pub const DEFAULT_MAX_STDIO_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
 impl McpDefaults {
     /// The startup budget for a server whose own sensible value is `fallback` —
@@ -253,5 +267,12 @@ impl McpDefaults {
     #[must_use]
     pub fn tool_or(&self, fallback: u64) -> u64 {
         self.tool_timeout_ms.unwrap_or(fallback)
+    }
+
+    /// The largest message a stdio server may send, in bytes.
+    #[must_use]
+    pub fn max_stdio_message(&self) -> usize {
+        self.max_stdio_message_bytes
+            .map_or(DEFAULT_MAX_STDIO_MESSAGE_BYTES, NonZeroUsize::get)
     }
 }

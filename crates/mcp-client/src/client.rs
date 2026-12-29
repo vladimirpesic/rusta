@@ -1,5 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use agent_core::process_group::{self, KillOnDrop, STOP_GRACE};
+use agent_core::sync::LockExt;
 use rmcp::{
     ClientHandler, ServiceExt,
     model::{
@@ -151,14 +154,21 @@ pub struct McpClient {
     service: RunningService<RoleClient, RustaClient>,
     /// What a stdio server wrote to stderr lately; `None` for HTTP.
     stderr: Option<StderrTail>,
+    /// The process group of a stdio server and what it starts, killed when
+    /// the connection is dropped without [`shut_down`](Self::shut_down).
+    group: Mutex<Option<KillOnDrop>>,
 }
+
+/// How long a stdio server told to end, by the end of its input, gets before
+/// it is sent SIGTERM.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
 
 /// How much of a stdio server's stderr is kept to quote in an error.
 const STDERR_TAIL_BYTES: usize = 4 * 1024;
 
 /// How long a failed start waits for the server's last words on stderr. The
 /// transport is gone by then and the child killed, so its stderr is closing.
-const STDERR_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+const STDERR_SETTLE: Duration = Duration::from_secs(1);
 
 /// The recent stderr output of a stdio server, at most [`STDERR_TAIL_BYTES`].
 ///
@@ -170,14 +180,11 @@ const STDERR_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
 /// shows them), and the tail is quoted when the server fails to start or its
 /// connection drops, when it is the explanation.
 #[derive(Debug, Clone, Default)]
-struct StderrTail(std::sync::Arc<std::sync::Mutex<String>>);
+struct StderrTail(Arc<Mutex<String>>);
 
 impl StderrTail {
     fn push_line(&self, line: &str) {
-        let mut tail = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut tail = self.0.lock_or_recover();
         tail.push_str(line);
         tail.push('\n');
         if tail.len() > STDERR_TAIL_BYTES {
@@ -191,10 +198,7 @@ impl StderrTail {
 
     /// What was kept, trimmed; `None` when the server wrote nothing.
     fn snapshot(&self) -> Option<String> {
-        let tail = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tail = self.0.lock_or_recover();
         let trimmed = tail.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
@@ -283,23 +287,21 @@ impl ClientHandler for RustaClient {
 }
 
 impl McpClient {
-    /// Connect to an MCP server described by `config`. `tools_changed` is
-    /// notified when the server says its tools changed.
+    /// Connect to the MCP server `config` describes, an HTTP one with `token`.
+    /// A stdio server may send messages of `max_message` bytes at most.
+    /// `tools_changed` is notified when the server says its tools changed.
     pub async fn connect(
         config: &McpServerConfig,
+        token: Option<&str>,
+        max_message: usize,
         tools_changed: Option<Arc<Notify>>,
     ) -> Result<Self, McpError> {
         if let Some(url) = &config.url {
-            Self::connect_http(url, config.token.as_deref(), tools_changed).await
+            Self::connect_http(url, token, tools_changed).await
         } else if let Some(cmd) = &config.command {
-            Self::connect_command(
-                cmd,
-                &config.args,
-                &config.env,
-                config.cwd.as_deref(),
-                tools_changed,
-            )
-            .await
+            let command =
+                Self::build_command(cmd, &config.args, &config.env, config.cwd.as_deref());
+            Self::connect_command(cmd, command, max_message, tools_changed).await
         } else {
             Err(McpError::Config(
                 "MCP server config must specify either `command` or `url`".to_string(),
@@ -307,26 +309,34 @@ impl McpClient {
         }
     }
 
-    /// Connect via stdio to a spawned child process. `tools_changed` is
-    /// notified when the server says its tools changed.
-    pub async fn connect_command(
+    /// Start `command`, named `cmd` in the log, and connect to it over stdio.
+    ///
+    /// The server runs in a process group of its own, so that a Ctrl+C meant
+    /// for Rusta does not reach it.
+    async fn connect_command(
         cmd: &str,
-        args: &[String],
-        env: &std::collections::HashMap<String, String>,
-        cwd: Option<&std::path::Path>,
+        mut command: Command,
+        max_message: usize,
         tools_changed: Option<Arc<Notify>>,
     ) -> Result<Self, McpError> {
-        let command = Self::build_command(cmd, args, env, cwd);
+        process_group::isolate(&mut command);
         let (transport, stderr) = TokioChildProcess::builder(command)
             .stderr(std::process::Stdio::piped())
+            .max_line_length(max_message)
             .spawn()
             .map_err(McpError::Transport)?;
+        // On Windows the transport ends the server itself.
+        let group = transport
+            .id()
+            .filter(|_| cfg!(unix))
+            .map(KillOnDrop::of_pid);
         let tail = StderrTail::default();
         let drain = stderr.map(|stderr| drain_stderr(stderr, cmd.to_string(), tail.clone()));
         match (RustaClient { tools_changed }).serve(transport).await {
             Ok(service) => Ok(Self {
                 service,
                 stderr: Some(tail),
+                group: Mutex::new(group),
             }),
             Err(error) => {
                 if let Some(drain) = drain {
@@ -342,7 +352,7 @@ impl McpClient {
 
     /// Connect via streamable HTTP/SSE. `tools_changed` is notified when the
     /// server says its tools changed.
-    pub async fn connect_http(
+    async fn connect_http(
         url: &str,
         token: Option<&str>,
         tools_changed: Option<Arc<Notify>>,
@@ -352,7 +362,7 @@ impl McpClient {
             config = config.auth_header(t);
         }
         let http_client = lm_bridge::http::client_builder()
-            .timeout(std::time::Duration::from_secs(60))
+            .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| McpError::Transport(std::io::Error::other(e)))?;
         // Wrapped so that servers which ack notifications with a bodyless `200`
@@ -369,7 +379,30 @@ impl McpClient {
         Ok(Self {
             service,
             stderr: None,
+            group: Mutex::new(None),
         })
+    }
+
+    /// End the connection, and a stdio server with all it started. The server
+    /// is told by the end of its input, then by SIGTERM, and killed if it
+    /// still runs after that.
+    pub async fn shut_down(&self) {
+        self.end(EXIT_WAIT, Some(STOP_GRACE)).await;
+    }
+
+    /// End the connection because Rusta exits: as
+    /// [`shut_down`](Self::shut_down), but a server that has not ended within
+    /// a second is sent SIGTERM and left to end by itself.
+    pub async fn hang_up(&self) {
+        self.end(EXIT_WAIT / 2, None).await;
+    }
+
+    async fn end(&self, wait: Duration, grace: Option<Duration>) {
+        self.service.cancellation_token().cancel();
+        let group = self.group.lock_or_recover().take();
+        if let Some(group) = group {
+            group.finish(wait, grace).await;
+        }
     }
 
     /// The end of what a stdio server has written to stderr, trimmed; `None`
@@ -687,19 +720,18 @@ mod stderr_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_start_quotes_the_servers_stderr() {
-        let error = McpClient::connect_command(
-            "sh",
-            &[
+        let config = McpServerConfig {
+            command: Some("sh".to_string()),
+            args: vec![
                 "-c".to_string(),
                 "echo 'fatal: no index at /nowhere/devscriptor.db' >&2; exit 3".to_string(),
             ],
-            &std::collections::HashMap::new(),
-            None,
-            None,
-        )
-        .await
-        .err()
-        .expect("a server that exits cannot initialize");
+            ..McpServerConfig::default()
+        };
+        let error = McpClient::connect(&config, None, 1024, None)
+            .await
+            .err()
+            .expect("a server that exits cannot initialize");
         let text = error.to_string();
         assert!(text.starts_with("MCP initialization failed"), "{text}");
         assert!(

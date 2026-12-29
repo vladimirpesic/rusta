@@ -2,36 +2,42 @@
 //! workspace-trust gate, merged into the command line.
 
 use std::io;
+use std::path::PathBuf;
 
 use crate::cli::Cli;
 use crate::{config, endpoints, provider_defaults, trust};
 
-/// Load the config layers, the project's through `gate`, which decides what
-/// of it this folder is trusted for.
-pub(crate) fn load_config(cli: &Cli, gate: &mut trust::Gate) -> config::Config {
-    // Sources are layered lowest-precedence first, so an explicit `--config`
-    // is appended last: naming a file on the command line is the strongest
-    // statement about which settings this invocation should use.
+/// The config files this run reads, lowest-precedence first. An explicit
+/// `--config` comes last: naming a file on the command line is the strongest
+/// statement about which settings this invocation should use.
+pub(crate) fn config_sources(cli: &Cli) -> Vec<(config::Source, PathBuf)> {
     let mut sources = config::Config::default_sources(&cli.cwd);
     if let Some(path) = &cli.config {
         sources.push((config::Source::Explicit, path.clone()));
     }
-    // A config that cannot be read is an error to fix, not one to run
-    // without: falling back to defaults would drop the provider, key and
-    // permission rules without a word.
-    let loaded = config::Config::load_sources(&sources, |lower, path, layer| {
-        Ok(gate.settle(trust::ProjectLayer::split(path, layer, lower)?))
-    });
-    match loaded {
-        Ok(config) => {
-            withhold_credentials(&config);
-            config
-        }
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(2);
-        }
-    }
+    sources
+}
+
+/// Read the config layers, the project's through `gate`, which decides what
+/// of it this folder is trusted for.
+pub(crate) fn read_config(cli: &Cli, gate: &mut trust::Gate) -> anyhow::Result<config::Config> {
+    let config = gate.reading(|gate| {
+        config::Config::load_sources(&config_sources(cli), |lower, path, layer| {
+            Ok(gate.settle(trust::ProjectLayer::split(path, layer, lower)?))
+        })
+    })?;
+    withhold_credentials(&config);
+    Ok(config)
+}
+
+/// [`read_config`] for a run that starts. A config that cannot be read ends
+/// it: falling back to defaults would drop the provider, key and permission
+/// rules without a word.
+pub(crate) fn load_config(cli: &Cli, gate: &mut trust::Gate) -> config::Config {
+    read_config(cli, gate).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(2);
+    })
 }
 
 /// Keep Rusta's keys out of every process it starts: no command, hook or MCP

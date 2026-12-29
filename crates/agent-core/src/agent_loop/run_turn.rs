@@ -127,7 +127,12 @@ pub(crate) fn step_tool_table(
     tool_disclosure: &Mutex<ToolDisclosureState>,
 ) -> Vec<lm_bridge::tool::Tool> {
     let (list, left_out) = capped_tool_table(registry, tool_ctx, tool_disclosure);
-    if tool_disclosure.lock_or_recover().note_capped(&left_out) && !left_out.is_empty() {
+    let cap_changed = {
+        let mut disclosure = tool_disclosure.lock_or_recover();
+        disclosure.note_table_offered();
+        disclosure.note_capped(&left_out)
+    };
+    if cap_changed && !left_out.is_empty() {
         tracing::warn!(
             "the model takes at most {} tools per request; left out: {}",
             list.len(),
@@ -163,7 +168,7 @@ pub(crate) fn offered_tools(
     tool_disclosure: &Mutex<ToolDisclosureState>,
 ) -> Vec<lm_bridge::tool::Tool> {
     let reg = registry.lock_or_recover();
-    let has_dynamic = !reg.dynamic_definition_names().is_empty();
+    let has_dynamic = reg.has_dynamic();
     let goal_manager = tool_ctx.goal_manager.lock_or_recover();
     let mut list: Vec<lm_bridge::tool::Tool> = reg
         .all()

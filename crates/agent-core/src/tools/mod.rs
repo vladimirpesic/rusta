@@ -1,4 +1,5 @@
 pub mod builtin;
+pub mod roster;
 
 use std::{collections::HashMap, collections::HashSet, sync::Arc};
 
@@ -101,6 +102,12 @@ impl ToolRegistry {
 
     pub fn dynamic_definition_names(&self) -> Vec<&str> {
         self.dynamic_names.iter().map(String::as_str).collect()
+    }
+
+    /// Whether any tool is dynamic, so that `select_tools` has something to
+    /// load.
+    pub fn has_dynamic(&self) -> bool {
+        !self.dynamic_names.is_empty()
     }
 
     pub fn is_dynamic(&self, name: &str) -> bool {

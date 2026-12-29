@@ -450,7 +450,7 @@ pub struct ExecutableToolContext {
     /// which rides with the first prompt of its conversation, and with the
     /// next one after compaction drops it: [`crate::McpGuidance::reminder`].
     /// `None` for an agent without them.
-    pub tools_reminder: Option<Arc<str>>,
+    pub tools_reminder: Option<Arc<crate::ToolsReminder>>,
     /// The session's prompt as its sub-agents get it, with their role in its
     /// slot. `None` gives them their role and the environment section alone.
     pub subagent_prompt: Option<Arc<crate::prompt::SubagentPrompt>>,

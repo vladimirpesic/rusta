@@ -53,6 +53,9 @@ pub struct ToolDisclosureState {
     /// Tools the last capped tool table left out, so the warning is given
     /// once per change rather than on every step.
     capped: Vec<String>,
+    /// Whether a request of this conversation went out with a tool table: a
+    /// change to the table loses the prompt cache from then on.
+    table_offered: bool,
     /// Per-name failed `select_tools` attempts, keyed by lowercased name.
     /// A name is added on every selection that leaves it unavailable
     /// (stale-loaded or unknown) and removed as soon as a selection
@@ -97,6 +100,18 @@ impl ToolDisclosureState {
     pub fn unload_all(&mut self) {
         self.loaded.clear();
         self.delivered.clear();
+        self.table_offered = false;
+    }
+
+    /// Note that a request of this conversation carries the tool table.
+    pub fn note_table_offered(&mut self) {
+        self.table_offered = true;
+    }
+
+    /// Whether a request of this conversation carried a tool table.
+    #[must_use]
+    pub fn table_was_offered(&self) -> bool {
+        self.table_offered
     }
 
     /// Deliver `name`'s definition again, if it is loaded: it changed since

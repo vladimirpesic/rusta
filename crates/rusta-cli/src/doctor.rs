@@ -859,7 +859,7 @@ async fn check_mcp_servers(config: &Config) -> Check {
     }
 
     let statuses = manager.statuses().await;
-    manager.stop_all();
+    manager.shutdown().await;
     let unserved = unserved_preloads(&config.mcp_servers, &mut events);
 
     let names = |want: fn(&McpStatus) -> bool| -> Vec<&str> {
@@ -932,7 +932,7 @@ fn unserved_preloads(
         let McpEvent::ToolsAdded {
             server,
             deferred: true,
-            preloaded,
+            in_table,
             ..
         } = event
         else {
@@ -947,7 +947,7 @@ fn unserved_preloads(
         };
         for name in names {
             let suffix = format!("__{name}");
-            if !preloaded.iter().any(|tool| tool.ends_with(&suffix)) {
+            if !in_table.iter().any(|tool| tool.ends_with(&suffix)) {
                 unserved.push(format!("{server}: {name}"));
             }
         }
@@ -994,11 +994,11 @@ mod tests {
             },
         ];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let added = |server: &str, deferred: bool, preloaded: &[&str]| McpEvent::ToolsAdded {
+        let added = |server: &str, deferred: bool, in_table: &[&str]| McpEvent::ToolsAdded {
             server: server.to_string(),
             tools: Vec::new(),
             deferred,
-            preloaded: preloaded.iter().map(ToString::to_string).collect(),
+            in_table: in_table.iter().map(ToString::to_string).collect(),
         };
         tx.send(added("code", true, &["mcp__code__semantic_search"]))
             .unwrap();

@@ -1,17 +1,18 @@
 use std::{
     path::PathBuf,
     sync::Arc,
-    sync::Mutex as StdMutex,
-    sync::Weak,
     sync::atomic::{AtomicBool, Ordering},
+    sync::{Mutex as StdMutex, RwLock as StdRwLock, Weak},
     time::Duration,
 };
 
 use agent_core::agent_loop::types::{ExecutableTool, ToolAccess, ToolAccesses};
+use agent_core::sync::{LockExt, RwLockExt};
 use async_trait::async_trait;
 use lm_bridge::tool::Tool;
 use rmcp::model::ToolAnnotations;
 use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -61,16 +62,15 @@ pub enum McpEvent {
     },
     /// Tools became available for the first time or after a reconnect.
     /// `deferred` says whether they are loadable on demand (`select_tools`)
-    /// rather than always in the tool table; see
-    /// [`McpServerConfig::defers_tools`]. `preloaded` names those of `tools`
-    /// that go in the tool table all the same: the server's
-    /// [`preload`](McpServerConfig::preload) list, empty when nothing is
-    /// deferred.
+    /// rather than in the tool table; see [`McpServerConfig::defers_tools`].
+    /// `in_table` names those of `tools` that the configuration puts in the
+    /// tool table: the server's [`preload`](McpServerConfig::preload) list,
+    /// or every tool where `deferred = false` is set.
     ToolsAdded {
         server: String,
         tools: Vec<Arc<dyn ExecutableTool>>,
         deferred: bool,
-        preloaded: Vec<String>,
+        in_table: Vec<String>,
     },
     /// Tools are no longer available because the server disconnected.
     ToolsRemoved { server: String, tools: Vec<String> },
@@ -100,7 +100,7 @@ impl std::fmt::Debug for McpEvent {
                 server,
                 tools,
                 deferred,
-                preloaded,
+                in_table,
             } => f
                 .debug_struct("ToolsAdded")
                 .field("server", server)
@@ -112,7 +112,7 @@ impl std::fmt::Debug for McpEvent {
                         .collect::<Vec<_>>(),
                 )
                 .field("deferred", deferred)
-                .field("preloaded", preloaded)
+                .field("in_table", in_table)
                 .finish(),
             Self::ToolsRemoved { server, tools } => f
                 .debug_struct("ToolsRemoved")
@@ -133,10 +133,36 @@ impl std::fmt::Debug for McpEvent {
     }
 }
 
-/// Manages a set of MCP server connections, reconnections, and tool registration.
+/// How long the first attempt to reconnect waits; each failed one doubles it.
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+/// The longest a reconnect attempt waits.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How long a connection must hold for the next loss to start over from
+/// [`FIRST_BACKOFF`]: a server that keeps crashing is started ever less often.
+const STEADY_CONNECTION: Duration = Duration::from_secs(60);
+
+/// Manages a set of MCP server connections, reconnections, and tool
+/// registration. Clones share the servers.
 #[derive(Clone)]
 pub struct McpConnectionManager {
-    servers: Vec<Arc<ServerHandle>>,
+    /// The servers, in the order they are configured.
+    servers: Arc<StdRwLock<Vec<Arc<ServerHandle>>>>,
+    event_tx: Option<mpsc::UnboundedSender<McpEvent>>,
+}
+
+/// What [`McpConnectionManager::apply`] changed, by server name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpChanges {
+    pub added: Vec<String>,
+    pub restarted: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl McpChanges {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.restarted.is_empty() && self.removed.is_empty()
+    }
 }
 
 impl McpConnectionManager {
@@ -151,7 +177,7 @@ impl McpConnectionManager {
         defaults: McpDefaults,
     ) -> (Self, mpsc::UnboundedReceiver<McpEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self::with_events(configs, defaults, Some(&tx)), rx)
+        (Self::with_events(configs, defaults, Some(tx)), rx)
     }
 
     /// Create a new manager without emitting events (useful in tests).
@@ -160,32 +186,30 @@ impl McpConnectionManager {
         Self::with_events(configs, defaults, None)
     }
 
-    /// A handle for each server, each with the wire-safe part its tools are
-    /// qualified with ([`crate::tool_name::server_parts`]).
     fn with_events(
         configs: Vec<McpServerConfig>,
         defaults: McpDefaults,
-        event_tx: Option<&mpsc::UnboundedSender<McpEvent>>,
+        event_tx: Option<mpsc::UnboundedSender<McpEvent>>,
     ) -> Self {
-        let names: Vec<&str> = configs.iter().map(|config| config.name.as_str()).collect();
-        let parts = crate::tool_name::server_parts(&names);
-        let servers = configs
-            .into_iter()
-            .zip(parts)
-            .map(|(config, part)| {
-                let server = Arc::new(ServerHandle::new(config, part, defaults, event_tx.cloned()));
-                server.set_self_ref(Arc::downgrade(&server));
-                server
-            })
+        let servers = with_server_parts(configs)
+            .map(|(config, part)| ServerHandle::shared(config, part, defaults, event_tx.clone()))
             .collect();
-        Self { servers }
+        Self {
+            servers: Arc::new(StdRwLock::new(servers)),
+            event_tx,
+        }
+    }
+
+    /// The servers as they are now.
+    fn servers(&self) -> Vec<Arc<ServerHandle>> {
+        self.servers.read_or_recover().clone()
     }
 
     /// The servers whose names have characters model APIs refuse in tool
     /// names, with the part their tools are qualified with instead.
     #[must_use]
     pub fn renamed_servers(&self) -> Vec<(String, String)> {
-        self.servers
+        self.servers()
             .iter()
             .filter(|server| server.server_part() != server.name())
             .map(|server| (server.name().to_string(), server.server_part().to_string()))
@@ -194,25 +218,77 @@ impl McpConnectionManager {
 
     /// Start managing all configured servers in the background.
     pub async fn start_all(&self) {
-        for server in &self.servers {
-            let server = server.clone();
-            tokio::spawn(async move {
-                server.run().await;
-            });
+        for server in self.servers() {
+            server.start();
         }
     }
 
     /// Cancel all background management tasks.
     pub fn stop_all(&self) {
-        for server in &self.servers {
+        for server in self.servers() {
             server.task_cancel.cancel();
         }
     }
 
+    /// Bring the running servers in line with `configs` and `defaults`, for a
+    /// configuration that changed: a server no longer in it is stopped and
+    /// its tools removed, a new one is started, and one whose settings
+    /// changed is restarted. The others are not touched.
+    pub async fn apply(&self, configs: Vec<McpServerConfig>, defaults: McpDefaults) -> McpChanges {
+        let mut changes = McpChanges::default();
+        let mut old = self.servers();
+        let mut started = Vec::new();
+        let servers = with_server_parts(configs)
+            .map(|(config, part)| {
+                let known = old
+                    .iter()
+                    .position(|server| server.name() == config.name)
+                    .map(|at| old.remove(at));
+                let list = match known {
+                    Some(server) if server.runs_with(&config, &part, &defaults) => return server,
+                    Some(server) => {
+                        started.push(Some(server));
+                        &mut changes.restarted
+                    }
+                    None => {
+                        started.push(None);
+                        &mut changes.added
+                    }
+                };
+                list.push(config.name.clone());
+                ServerHandle::shared(config, part, defaults, self.event_tx.clone())
+            })
+            .collect::<Vec<_>>();
+        changes.removed = old.iter().map(|server| server.name().to_string()).collect();
+        *self.servers.write_or_recover() = servers.clone();
+
+        let stopping = old.iter().chain(started.iter().flatten());
+        futures::future::join_all(stopping.map(|server| server.stop())).await;
+        // In the place of the ones just stopped, whose tools and ports are
+        // free now.
+        for server in servers {
+            server.start();
+        }
+        changes
+    }
+
+    /// End every connection because Rusta exits ([`McpClient::hang_up`]).
+    pub async fn shutdown(&self) {
+        let servers = self.servers();
+        futures::future::join_all(servers.iter().map(|server| async {
+            let client = server.client.lock().await.take();
+            server.task_cancel.cancel();
+            if let Some(client) = client {
+                client.hang_up().await;
+            }
+        }))
+        .await;
+    }
+
     /// Snapshot of current statuses keyed by server name.
     pub async fn statuses(&self) -> Vec<(String, McpStatus)> {
-        let mut out = Vec::with_capacity(self.servers.len());
-        for server in &self.servers {
+        let mut out = Vec::new();
+        for server in self.servers() {
             out.push((server.config.name.clone(), server.status().await));
         }
         out
@@ -220,8 +296,18 @@ impl McpConnectionManager {
 
     /// Find a server by name.
     pub fn get(&self, name: &str) -> Option<Arc<ServerHandle>> {
-        self.servers.iter().find(|s| s.name() == name).cloned()
+        self.servers().into_iter().find(|s| s.name() == name)
     }
+}
+
+/// Each of `configs` with the wire-safe part its tools are qualified with
+/// ([`crate::tool_name::server_parts`]).
+fn with_server_parts(
+    configs: Vec<McpServerConfig>,
+) -> impl Iterator<Item = (McpServerConfig, String)> {
+    let names: Vec<&str> = configs.iter().map(|config| config.name.as_str()).collect();
+    let parts = crate::tool_name::server_parts(&names);
+    configs.into_iter().zip(parts)
 }
 
 /// Handle to a single managed MCP server.
@@ -230,12 +316,10 @@ pub struct ServerHandle {
     /// The wire-safe part this server's tools are qualified with:
     /// `mcp__<server_part>__<tool>` ([`crate::tool_name`]).
     server_part: String,
-    /// The global `[mcp] default_deferred` captured at manager construction.
-    /// Not folded into `config` (the deferral decision needs the tool count,
-    /// which only exists at connect time); consulted on every (re)connect,
-    /// but since the value is frozen at startup, a changed default only
-    /// takes effect after a restart.
-    default_deferred: Option<bool>,
+    /// The global `[mcp]` section the server was started with. The deferral
+    /// decision needs the tool count, which only exists at connect time, so
+    /// its default is not folded into `config`.
+    defaults: McpDefaults,
     status: Mutex<McpStatus>,
     client: Mutex<Option<Arc<McpClient>>>,
     tools: Mutex<Vec<Tool>>,
@@ -250,6 +334,8 @@ pub struct ServerHandle {
     /// (`notifications/tools/list_changed`): they are listed again.
     tools_changed: Arc<tokio::sync::Notify>,
     task_cancel: CancellationToken,
+    /// The lifecycle loop, once [started](Self::start).
+    task: StdMutex<Option<JoinHandle<()>>>,
     connection_cancel: Mutex<CancellationToken>,
     event_tx: Option<mpsc::UnboundedSender<McpEvent>>,
     auth_token: Mutex<Option<String>>,
@@ -273,8 +359,8 @@ struct Discovered {
     tools: Vec<Arc<dyn ExecutableTool>>,
     /// Whether the server's tools load on demand.
     deferred: bool,
-    /// Those of `tools` that are in the tool table all the same.
-    preloaded: Vec<String>,
+    /// Those of `tools` that the configuration puts in the tool table.
+    in_table: Vec<String>,
 }
 
 /// A token endpoint, and where requests to it may go.
@@ -291,15 +377,64 @@ enum WatchEnd {
     Reconnect,
 }
 
+/// How one connection, or the attempt to make it, ended.
+enum ConnectionEnd {
+    /// Connect again at once: new credentials are in place, or a call waits
+    /// for the lost connection.
+    Again,
+    /// The connection held for this long, then was lost.
+    Lost(Duration),
+    /// The attempt failed.
+    Failed,
+    /// Connecting can never work as configured.
+    Hopeless,
+}
+
 impl ServerHandle {
-    fn new(
+    /// A handle, not yet started, that can hand out references to itself.
+    fn shared(
         config: McpServerConfig,
         server_part: String,
         defaults: McpDefaults,
         event_tx: Option<mpsc::UnboundedSender<McpEvent>>,
-    ) -> Self {
+    ) -> Arc<Self> {
         let credentials = CredentialStore::for_server(&config.name);
-        Self::with_credentials(config, server_part, defaults, event_tx, credentials)
+        let server = Arc::new(Self::with_credentials(
+            config,
+            server_part,
+            defaults,
+            event_tx,
+            credentials,
+        ));
+        server.set_self_ref(Arc::downgrade(&server));
+        server
+    }
+
+    /// Whether this server runs as `config`, `part` and `defaults` have it.
+    /// The global timeouts are in the server's own by now.
+    fn runs_with(&self, config: &McpServerConfig, part: &str, defaults: &McpDefaults) -> bool {
+        self.config == *config
+            && self.server_part == part
+            && self.defaults.default_deferred == defaults.default_deferred
+            && self.defaults.max_stdio_message() == defaults.max_stdio_message()
+    }
+
+    /// Start connecting, in the background, unless that was done already.
+    fn start(self: &Arc<Self>) {
+        let mut task = self.task.lock_or_recover();
+        if task.is_none() {
+            *task = Some(tokio::spawn(Arc::clone(self).run()));
+        }
+    }
+
+    /// Stop for good: the connection is ended and the tools removed. A server
+    /// process has ended when this returns.
+    async fn stop(&self) {
+        self.task_cancel.cancel();
+        let task = self.task.lock_or_recover().take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
     }
 
     /// A handle persisting its OAuth grant in `credentials`.
@@ -327,7 +462,7 @@ impl ServerHandle {
         Self {
             config,
             server_part,
-            default_deferred: defaults.default_deferred,
+            defaults,
             status: Mutex::new(initial_status),
             client: Mutex::new(None),
             tools: Mutex::new(Vec::new()),
@@ -336,6 +471,7 @@ impl ServerHandle {
             repeatable_tools: Mutex::new(HashSet::new()),
             tools_changed: Arc::new(tokio::sync::Notify::new()),
             task_cancel: CancellationToken::new(),
+            task: StdMutex::new(None),
             connection_cancel: Mutex::new(CancellationToken::new()),
             event_tx,
             auth_token: Mutex::new(initial_token),
@@ -349,16 +485,12 @@ impl ServerHandle {
     }
 
     pub fn set_self_ref(&self, weak: Weak<ServerHandle>) {
-        *self
-            .self_ref
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = weak;
+        *self.self_ref.lock_or_recover() = weak;
     }
 
     async fn self_arc(&self) -> Arc<ServerHandle> {
         self.self_ref
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_or_recover()
             .upgrade()
             .expect("ServerHandle self-reference was not initialized")
     }
@@ -408,15 +540,8 @@ impl ServerHandle {
         if self.config.disabled {
             return;
         }
-
-        let mut backoff = Duration::from_secs(1);
-        let max_backoff = Duration::from_secs(30);
-
-        loop {
-            if self.task_cancel.is_cancelled() {
-                break;
-            }
-
+        let mut backoff = FIRST_BACKOFF;
+        while !self.task_cancel.is_cancelled() {
             let connection_cancel = self.reset_connection_cancel().await;
             self.set_status(McpStatus::Pending, None).await;
             // An expiring grant is renewed before it is sent, not after the
@@ -424,78 +549,83 @@ impl ServerHandle {
             if self.grant_expires_within(oauth::REFRESH_AHEAD).await {
                 self.refresh_grant().await;
             }
+            match self.connect_and_watch(&connection_cancel).await {
+                ConnectionEnd::Hopeless => break,
+                ConnectionEnd::Again => {
+                    backoff = FIRST_BACKOFF;
+                    continue;
+                }
+                ConnectionEnd::Lost(held) if held >= STEADY_CONNECTION => backoff = FIRST_BACKOFF,
+                ConnectionEnd::Lost(_) | ConnectionEnd::Failed => {}
+            }
+            tokio::select! {
+                () = tokio::time::sleep(backoff) => {}
+                // Stopped, or asked to connect now.
+                () = connection_cancel.cancelled() => {}
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+        self.clear_tools().await;
+    }
 
-            match self.try_connect(&connection_cancel).await {
-                Ok(client) => {
-                    let client = Arc::new(client);
-                    *self.client.lock().await = Some(client.clone());
-
-                    // Clear any stale tool definitions from a previous connection
-                    // so rediscovery re-emits the current set.
-                    self.clear_tools().await;
-
-                    match self.discover_and_emit(&client).await {
-                        Ok(discovered) => {
-                            self.set_status(McpStatus::Connected, None).await;
-                            self.emit_added(discovered);
-                            backoff = Duration::from_secs(1);
-
-                            // Block until the transport closes or we are asked to reconnect.
-                            let end = self.watch_close(&client, &connection_cancel).await;
-
-                            // Clean up tools and schedule a reconnect.
-                            self.clear_tools().await;
-                            *self.client.lock().await = None;
-                            if matches!(end, WatchEnd::Reconnect) {
-                                // New credentials: reconnect now, not after a backoff.
-                                continue;
-                            }
-                            // What the server said last is why, if it crashed.
-                            let stderr = client
-                                .stderr_tail()
-                                .map_or_else(String::new, |tail| format!("\nstderr: {tail}"));
-                            self.set_status(
-                                McpStatus::Failed(format!("transport closed{stderr}")),
-                                Some(format!("transport closed; reconnecting{stderr}")),
-                            )
-                            .await;
-
-                            tokio::time::sleep(backoff).await;
-                            backoff = (backoff * 2).min(max_backoff);
-                        }
-                        Err(e) => {
-                            let is_fatal = e.is_fatal();
-                            let token_acquired = self.handle_connection_error(e).await;
-                            if is_fatal {
-                                break;
-                            }
-                            if token_acquired {
-                                backoff = Duration::from_secs(1);
-                                continue;
-                            }
-                            tokio::time::sleep(backoff).await;
-                            backoff = (backoff * 2).min(max_backoff);
-                        }
-                    }
+    /// Connect, announce the tools, and stay until the connection ends.
+    ///
+    /// The tools of a connection that is lost stay on offer while the next one
+    /// is made: a call waits for it, and the tool table of the conversation,
+    /// with the prompt cache behind it, stays as it is. They go when that
+    /// fails.
+    async fn connect_and_watch(&self, connection_cancel: &CancellationToken) -> ConnectionEnd {
+        let connected = async {
+            let client = Arc::new(self.try_connect(connection_cancel).await?);
+            *self.client.lock().await = Some(client.clone());
+            tokio::select! {
+                () = connection_cancel.cancelled() => Err(McpError::Cancelled),
+                discovered = self.discover_and_emit(&client) => Ok((client, discovered?)),
+            }
+        };
+        let (client, discovered) = match connected.await {
+            Ok(connected) => connected,
+            Err(error) => {
+                let client = self.client.lock().await.take();
+                if let Some(client) = client {
+                    client.shut_down().await;
                 }
                 // The manager stopped, or a new attempt was asked for.
-                Err(McpError::Cancelled) => continue,
-                Err(e) => {
-                    let is_fatal = e.is_fatal();
-                    let token_acquired = self.handle_connection_error(e).await;
-                    if is_fatal {
-                        break;
-                    }
-                    if token_acquired {
-                        // OAuth succeeded; reconnect immediately with the new token.
-                        backoff = Duration::from_secs(1);
-                        continue;
-                    }
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(max_backoff);
+                if matches!(error, McpError::Cancelled) {
+                    return ConnectionEnd::Again;
                 }
+                self.clear_tools().await;
+                let hopeless = error.is_fatal();
+                let token_acquired = self.handle_connection_error(error).await;
+                return if hopeless {
+                    ConnectionEnd::Hopeless
+                } else if token_acquired {
+                    ConnectionEnd::Again
+                } else {
+                    ConnectionEnd::Failed
+                };
             }
+        };
+        self.set_status(McpStatus::Connected, None).await;
+        self.emit_added(discovered);
+
+        let connected_at = tokio::time::Instant::now();
+        let end = self.watch_close(&client, connection_cancel).await;
+        *self.client.lock().await = None;
+        client.shut_down().await;
+        if matches!(end, WatchEnd::Reconnect) || self.task_cancel.is_cancelled() {
+            return ConnectionEnd::Again;
         }
+        // What the server said last is why, if it crashed.
+        let stderr = client
+            .stderr_tail()
+            .map_or_else(String::new, |tail| format!("\nstderr: {tail}"));
+        self.set_status(
+            McpStatus::Failed(format!("transport closed{stderr}")),
+            Some(format!("transport closed; reconnecting{stderr}")),
+        )
+        .await;
+        ConnectionEnd::Lost(connected_at.elapsed())
     }
 
     /// Handle a connection error. Returns `true` if an OAuth flow was started
@@ -748,33 +878,18 @@ impl ServerHandle {
     ) -> Result<McpClient, McpError> {
         let token = self.auth_token.lock().await.clone();
         *self.connected_token.lock().await = token.clone();
-        let connect_fut: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<McpClient, McpError>> + Send + '_>,
-        > = if let Some(url) = &self.config.url {
-            Box::pin(McpClient::connect_http(
-                url,
-                token.as_deref(),
-                Some(self.tools_changed.clone()),
-            ))
-        } else if let Some(cmd) = &self.config.command {
-            Box::pin(McpClient::connect_command(
-                cmd,
-                &self.config.args,
-                &self.config.env,
-                self.config.cwd.as_deref(),
-                Some(self.tools_changed.clone()),
-            ))
-        } else {
-            return Err(McpError::Config(
-                "MCP server config must specify either `command` or `url`".to_string(),
-            ));
-        };
+        let connecting = McpClient::connect(
+            &self.config,
+            token.as_deref(),
+            self.defaults.max_stdio_message(),
+            Some(self.tools_changed.clone()),
+        );
 
         tokio::select! {
             _ = connection_cancel.cancelled() => {
                 Err(McpError::Cancelled)
             }
-            result = tokio::time::timeout(self.config.startup_timeout(), connect_fut) => {
+            result = tokio::time::timeout(self.config.startup_timeout(), connecting) => {
                 result.map_err(|_| {
                     McpError::Service(Box::new(rmcp::service::ServiceError::Timeout {
                         timeout: self.config.startup_timeout(),
@@ -791,7 +906,7 @@ impl ServerHandle {
                 server: self.config.name.clone(),
                 tools: discovered.tools,
                 deferred: discovered.deferred,
-                preloaded: discovered.preloaded,
+                in_table: discovered.in_table,
             });
         }
     }
@@ -799,8 +914,8 @@ impl ServerHandle {
     /// List the server's tools, remember them in place of the ones known
     /// before, and return the new ones — and the known ones whose definition
     /// or annotations changed, to be registered again in place — whether this
-    /// server's tools are deferred, and which of those returned are preloaded
-    /// all the same. A known tool the server no longer lists is reported
+    /// server's tools are deferred, and which of those returned belong in the
+    /// tool table whatever else. A known tool the server no longer lists is reported
     /// removed, and a [`preload`](McpServerConfig::preload) name it does not
     /// list is warned about.
     async fn discover_and_emit(&self, client: &Arc<McpClient>) -> Result<Discovered, McpError> {
@@ -813,7 +928,9 @@ impl ServerHandle {
             })??;
 
         let self_arc = self.self_arc().await;
-        let deferred = self.config.defers_tools(infos.len(), self.default_deferred);
+        let deferred = self
+            .config
+            .defers_tools(infos.len(), self.defaults.default_deferred);
         let mut added = Vec::new();
         let mut guard = self.tools.lock().await;
         let mut properties_guard = self.tool_properties.lock().await;
@@ -826,7 +943,8 @@ impl ServerHandle {
         repeatable_guard.clear();
 
         let mut taken = HashSet::new();
-        let mut preloaded = Vec::new();
+        let mut in_table = Vec::new();
+        let inline = self.config.deferred.or(self.defaults.default_deferred) == Some(false);
         if deferred {
             for name in self.config.preload.iter().flatten() {
                 if !infos.iter().any(|info| &info.tool.name == name) {
@@ -850,8 +968,8 @@ impl ServerHandle {
             let unchanged = old_tools.get(&qualified) == Some(&definition)
                 && old_annotations.get(&qualified) == Some(&annotations);
             if !unchanged {
-                if deferred && self.config.preloads(&tool.name) {
-                    preloaded.push(qualified.clone());
+                if inline || self.config.preloads(&tool.name) {
+                    in_table.push(qualified.clone());
                 }
                 let mcp_tool = Arc::new(McpTool::new(
                     self_arc.clone(),
@@ -885,7 +1003,7 @@ impl ServerHandle {
         Ok(Discovered {
             tools: added,
             deferred,
-            preloaded,
+            in_table,
         })
     }
 
@@ -910,6 +1028,12 @@ impl ServerHandle {
     /// harmless: the server declares it read-only or idempotent.
     async fn is_repeatable(&self, original_name: &str) -> bool {
         self.repeatable_tools.lock().await.contains(original_name)
+    }
+
+    /// The names this server's tools are offered under.
+    pub async fn qualified_tool_names(&self) -> Vec<String> {
+        let tools = self.tools.lock().await;
+        tools.iter().map(|tool| tool.name.clone()).collect()
     }
 
     /// Return the original tool names currently known for this server.
@@ -1008,7 +1132,7 @@ impl ServerHandle {
         arguments: Option<serde_json::Value>,
     ) -> Result<crate::client::McpToolOutput, McpError> {
         let client = self.live_client().await?;
-        // Read before the call: a lost connection clears the tools.
+        // Read before the call: a connection lost for longer clears the tools.
         let repeatable = self.is_repeatable(original_name).await;
         let timeout = self.config.tool_timeout();
         let result =
@@ -1228,6 +1352,12 @@ impl ServerHandle {
         {
             return Ok(Arc::clone(client));
         }
+        if self.task_cancel.is_cancelled() {
+            return Err(McpError::Config(format!(
+                "MCP server '{}' was taken out of the configuration; do not call its tools again",
+                self.config.name
+            )));
+        }
         self.await_reconnected_client()
             .await
             .ok_or_else(|| McpError::Config("server is not connected".to_string()))
@@ -1263,7 +1393,8 @@ impl ServerHandle {
             if matches!(
                 self.status().await,
                 McpStatus::Disabled | McpStatus::NeedsAuth
-            ) || tokio::time::Instant::now() >= deadline
+            ) || self.task_cancel.is_cancelled()
+                || tokio::time::Instant::now() >= deadline
             {
                 return None;
             }

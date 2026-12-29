@@ -1174,3 +1174,87 @@ async fn a_deferred_servers_preloaded_tools_are_in_the_first_request() {
         "the other tools are announced"
     );
 }
+
+/// A server that is slow to start, and one the config names only once the
+/// run is under way, join in the middle of a turn. The first request does not
+/// wait for the slow one where `startup_wait_ms` is 0.
+#[tokio::test]
+async fn servers_join_a_turn_under_way() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../mcp-client/tests/fixtures/one_tool_server.py");
+    let entry = |name: &str, seconds: u32| {
+        format!(
+            "[[mcp_servers]]\nname = \"{name}\"\ncommand = \"python3\"\nargs = ['-c', \
+             'import runpy, sys, time; time.sleep({seconds}); \
+             runpy.run_path(sys.argv[1], run_name=\"__main__\")', '{}']\n",
+            fixture.display()
+        )
+    };
+    let home = tempfile::tempdir().unwrap();
+    let workdir = tempfile::tempdir().unwrap();
+    let config = home.path().join(".config/rusta/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let slow = format!("[mcp]\nstartup_wait_ms = 0\n{}", entry("slow", 1));
+    std::fs::write(&config, &slow).unwrap();
+
+    // The model works on until it has both servers' tools.
+    let with_added = format!("{slow}{}", entry("added", 0));
+    let asked = AtomicUsize::new(0);
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(move |request: &wiremock::Request| {
+            let turn = asked.fetch_add(1, Ordering::SeqCst);
+            if turn == 0 {
+                std::fs::write(&config, &with_added).unwrap();
+            }
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let tools = body["tools"].to_string();
+            let joined = ["mcp__slow__ping", "mcp__added__ping"]
+                .iter()
+                .all(|name| tools.contains(name));
+            let answer = if joined || turn == 60 {
+                sse_answer("done")
+            } else {
+                sse_bash_call(&format!("echo {turn}"))
+            };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_delay(Duration::from_millis(500))
+                .set_body_string(answer)
+        })
+        .mount(&server)
+        .await;
+    let base_url = server.uri();
+    let output = run_rusta_with_path(
+        home.path(),
+        workdir.path(),
+        &[
+            "--provider",
+            "kimi",
+            "--base-url",
+            &base_url,
+            "--yes",
+            "-p",
+            "wait",
+        ],
+        "/usr/bin:/bin",
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("MCP servers still starting: slow."),
+        "{stderr}"
+    );
+
+    let requests = chat_requests(&server).await;
+    let has = |request: &Value, name: &str| request["tools"].to_string().contains(name);
+    assert!(!has(&requests[0], "mcp__slow__ping"), "it does not wait");
+    let last = requests.last().unwrap();
+    assert!(has(last, "mcp__slow__ping"), "{} requests", requests.len());
+    assert!(has(last, "mcp__added__ping"), "{} requests", requests.len());
+}

@@ -13,11 +13,10 @@ use clap_complete::generate;
 use cli::Cli;
 use lm_bridge::providers::deepseek_catalog::DeepseekModelInfo;
 use lm_bridge::providers::kimi_catalog::KimiModelInfo;
-use mcp_client::manager::{McpConnectionManager, McpEvent, McpStatus};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use tracing::{info, warn};
+use tracing::info;
 
 // First, for its `print!` family to stand in for the standard one below.
 #[macro_use]
@@ -37,6 +36,7 @@ mod headless;
 mod hooks;
 mod interactive;
 mod kimi;
+mod mcp_session;
 mod native_web;
 mod onboarding;
 mod plan_usage;
@@ -118,7 +118,7 @@ async fn interrupt_signal(headless: bool) -> bool {
                     () = hangup => return false,
                 }
             }
-            _ => warn!("cannot listen for SIGINT/SIGTERM; only Ctrl+C will stop the run"),
+            _ => tracing::warn!("cannot listen for SIGINT/SIGTERM; only Ctrl+C will stop the run"),
         }
     }
     #[cfg(not(unix))]
@@ -293,66 +293,11 @@ async fn main() -> anyhow::Result<()> {
         apply_config(&mut cli, &config);
     }
 
-    // Auto-configure the Devscriptor code-intelligence server when it is installed
-    // and the user has not configured (or explicitly disabled) it themselves. Runs
-    // before `doctor` so the diagnostic reports it, and before the system prompt is
-    // built so the Devscriptor guidance is included.
-    // Resolve the global MCP timeouts before anything reads them: the injectors
-    // below need them, and every user-configured server that left its own unset
-    // is filled from them.
-    config.apply_mcp_env_overrides();
-    config.apply_mcp_timeout_defaults();
-
-    devscriptor::normalize_server_cwds(&mut config.mcp_servers, &cli.cwd);
-
-    if let Some(command) =
-        devscriptor::inject_devscriptor_server(&mut config.mcp_servers, &cli.cwd, &config.mcp)
-    {
-        info!(
-            "[mcp:{}] auto-detected: {command}",
-            devscriptor::SERVER_NAME
-        );
-    }
-    // Devscriptor's most-used tools sit in the tool table from the first
-    // request, whether Rusta configured the server or the user did; a model
-    // that must load a tool first mostly searches with `grep` instead.
-    devscriptor::preload_main_tools(&mut config.mcp_servers);
-
-    // Z.AI's web-search/reader/vision servers are injected for GLM Coding Plan
-    // keys. This must happen before `doctor` runs: otherwise the diagnostic
-    // reports on a server set that no real session ever uses, and silently
-    // misses failures.
-    let provider_for_mcp = cli
-        .provider
-        .clone()
-        .or_else(|| endpoints::env_non_empty("RUSTA_PROVIDER"))
-        .unwrap_or_else(|| "kimi".to_string());
-    let api_key_for_mcp = cli
-        .api_key
-        .clone()
-        .or_else(|| endpoints::env_non_empty("RUSTA_ZAI_API_KEY"))
-        .or_else(|| endpoints::env_non_empty("ZAI_API_KEY"))
-        .or_else(|| endpoints::env_non_empty("RUSTA_API_KEY"));
-    zai_mcp::inject_zai_mcp_servers(
-        &provider_for_mcp,
-        cli.billing.unwrap_or_default(),
-        api_key_for_mcp.as_deref(),
-        cli.region.unwrap_or_default(),
-        &mut config.mcp_servers,
-        &config.mcp,
-    );
-    // The GLM models this session may run: the main one and the sub-agent
-    // pool's. The Vision MCP server is started only if one of them needs it.
-    let session_models = vision_mcp::session_models(&cli, &provider_for_mcp, &config.subagent);
-    vision_mcp::inject_zai_vision_server(
-        &provider_for_mcp,
-        cli.billing.unwrap_or_default(),
-        api_key_for_mcp.as_deref(),
-        cli.region.unwrap_or_default(),
-        &session_models,
-        &mut config.mcp_servers,
-        &config.mcp,
-    );
+    // Before `doctor` runs, so that it reports on the servers a session has,
+    // and before the system prompt is built, which carries the guidance for
+    // Devscriptor.
+    let session_provider = mcp_session::session_provider(&cli);
+    mcp_session::configure_servers(&cli, &mut config);
 
     if matches!(cli.command, Some(cli::Commands::Doctor)) {
         doctor::run(&cli, &config, trust_gate.report()).await;
@@ -385,7 +330,7 @@ async fn main() -> anyhow::Result<()> {
     let timeouts = resolve_timeouts(&cli);
     let provider = build_provider(&cli, timeouts)?;
     for notice in provider_defaults::retirement_notices(
-        &provider_for_mcp,
+        &session_provider,
         Some(provider.model_name()),
         &config.subagent,
     ) {
@@ -621,40 +566,51 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Start the MCP connection manager and wire its events into the agent registry.
-    let (mcp_manager, mut mcp_events) =
-        McpConnectionManager::new(config.mcp_servers.clone(), config.mcp);
-    for (name, part) in mcp_manager.renamed_servers() {
+    // The session's MCP servers, whose tools join the agent's.
+    let mcp = {
+        let roster = agent.lock().await.tool_roster();
+        Arc::new(mcp_session::McpSession::new(
+            config.mcp_servers.clone(),
+            config.mcp,
+            mcp_session::ServerSource::config_files(cli.clone(), config.clone()),
+            trust_gate,
+            roster,
+        ))
+    };
+    for (name, part) in mcp.manager().renamed_servers() {
         eprintln!(
             "warning: MCP server \"{name}\" has characters model APIs refuse in tool names; \
              its tools are offered as mcp__{part}__<tool>"
         );
     }
     // The files the agent writes or edits are checked by Devscriptor's
-    // language servers, where the session has Devscriptor.
+    // language servers, while the session has Devscriptor.
     if cli
         .diagnostics_after_edit
         .or(config.diagnostics_after_edit)
         .unwrap_or(true)
-        && let Some(server) = mcp_manager.get(devscriptor::SERVER_NAME)
     {
+        let server = mcp.manager().get(devscriptor::SERVER_NAME);
+        let part = server
+            .as_ref()
+            .map_or(devscriptor::SERVER_NAME, |server| server.server_part());
         agent
             .lock()
             .await
             .set_diagnostics_tool(Some(mcp_client::tool_name::qualified_tool_name(
-                server.server_part(),
+                part,
                 devscriptor::DIAGNOSTICS_TOOL,
             )));
     }
     if let Some(fallback) =
-        vision_fallback::for_provider(&cli, llm.provider_name(), &config, &mcp_manager, timeouts)
+        vision_fallback::for_provider(&cli, llm.provider_name(), &config, mcp.manager(), timeouts)
     {
         agent.lock().await.set_vision_fallback(fallback);
     }
     // The provider's own web search and page reader (Z.AI's, or the Kimi
     // Coding Plan's).
     {
-        let web = native_web::clients(&cli, &provider_for_mcp);
+        let web = native_web::clients(&cli, &session_provider);
         let mut agent = agent.lock().await;
         if let Some(client) = web.search {
             agent.set_web_search_client(client);
@@ -663,72 +619,17 @@ async fn main() -> anyhow::Result<()> {
             agent.set_web_reader_client(client);
         }
     }
-    let agent_for_mcp = agent.clone();
-    tokio::spawn(async move {
-        while let Some(event) = mcp_events.recv().await {
-            match event {
-                McpEvent::Status {
-                    server,
-                    status,
-                    message,
-                } => {
-                    let msg = message.as_deref().unwrap_or("");
-                    match status {
-                        McpStatus::Connected => info!("[mcp:{server}] connected"),
-                        McpStatus::Failed(_) => warn!("[mcp:{server}] failed: {msg}"),
-                        McpStatus::NeedsAuth => {
-                            warn!("[mcp:{server}] needs authentication")
-                        }
-                        McpStatus::Pending => info!("[mcp:{server}] connecting"),
-                        McpStatus::Disabled => info!("[mcp:{server}] disabled"),
-                    }
-                }
-                McpEvent::ToolsAdded {
-                    server,
-                    tools,
-                    deferred,
-                    preloaded,
-                } => {
-                    // A large server's tools load on demand (`select_tools`),
-                    // but for the ones it preloads; a small one's sit in the
-                    // tool table like built-ins.
-                    let mut agent = agent_for_mcp.lock().await;
-                    for tool in tools {
-                        let name = tool.tool_definition().name.clone();
-                        let on_demand = deferred && !preloaded.contains(&name);
-                        if on_demand {
-                            agent.register_dynamic_tool(tool);
-                        } else {
-                            agent.register_tool(tool);
-                        }
-                        info!("[mcp:{server}] registered tool {name} (deferred: {on_demand})");
-                    }
-                }
-                McpEvent::ToolsRemoved { server, tools } => {
-                    let mut agent = agent_for_mcp.lock().await;
-                    for name in tools {
-                        agent.unregister_tool(&name);
-                        info!("[mcp:{server}] removed tool {name}");
-                    }
-                }
-                McpEvent::AuthRequired { server, tool } => {
-                    // Always in the tool table: a rejected call tells the model
-                    // to call it, so it must not first have to be loaded.
-                    let mut agent = agent_for_mcp.lock().await;
-                    let name = tool.tool_definition().name.clone();
-                    agent.register_tool(tool);
-                    info!("[mcp:{server}] registered auth tool {name}");
-                }
-                McpEvent::OAuthUrl { server, url } => {
-                    println!(
-                        "MCP server '{server}' needs authorization. Open this URL in your browser:\n{url}"
-                    );
-                }
-            }
-        }
-    });
-    mcp_manager.start_all().await;
-    wait_for_mcp_tools(&mcp_manager, &agent, &config.mcp_servers).await;
+    let headless = cli.prompt.is_some() || cli.prompt_file.is_some();
+    let starting = mcp
+        .start(mcp_session::startup_wait(&config.mcp, headless))
+        .await;
+    if !starting.is_empty() {
+        eprintln!(
+            "MCP servers still starting: {}. Their tools join the session when they are ready.",
+            starting.join(", ")
+        );
+    }
+    tokio::spawn(Arc::clone(&mcp).follow_config());
 
     let mut ctx = commands::CommandContext {
         agent,
@@ -736,7 +637,7 @@ async fn main() -> anyhow::Result<()> {
         cli: cli.clone(),
         config: ctx_config,
         timeouts,
-        mcp_manager,
+        mcp: Arc::clone(&mcp),
         profile_registry,
         skill_registry,
         instruction_files,
@@ -752,7 +653,6 @@ async fn main() -> anyhow::Result<()> {
     };
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
-    let headless = cli.prompt.is_some() || cli.prompt_file.is_some();
     tokio::spawn(async move {
         if interrupt_signal(headless).await {
             // Ctrl+C is the user's own cancel: the turn it cuts short is
@@ -768,9 +668,9 @@ async fn main() -> anyhow::Result<()> {
     // matters most.
     let outcome = run_session(&cli, &mut ctx, cancel).await;
     hooks::session_end(user_hooks.as_ref(), hooks::ctrl_c_again()).await;
-    // Whichever way the process exits below, what its commands still run does
-    // not outlive it.
-    background.shutdown().await;
+    // Whichever way the process exits below, what its commands still run and
+    // its MCP servers do not outlive it.
+    tokio::join!(background.shutdown(), mcp.shutdown());
     match outcome? {
         0 => Ok(()),
         code => std::process::exit(code),
@@ -998,80 +898,6 @@ fn tool_output_policy(
     ToolOutputPolicy::new(max_chars, root.join(dir_name))
         .with_read_max_chars(read_max_chars)
         .with_image_byte_budget(image_byte_budget)
-}
-
-/// Block until every enabled MCP server has settled and its tools are registered
-/// with the agent.
-///
-/// `McpConnectionManager` sets a server to `Connected` *before* emitting
-/// `ToolsAdded`, and that event is consumed on a background task. Without this
-/// wait, a headless `-p` run reaches its first turn with an empty dynamic-tool
-/// set: the model sees neither the `<tools_added>` announcement nor the
-/// `select_tools` tool (which is only offered when dynamic tools exist), and
-/// reports the MCP tools as unavailable.
-///
-/// Bounded by the largest configured startup timeout so a hung or failing server
-/// cannot block the agent indefinitely.
-async fn wait_for_mcp_tools(
-    manager: &McpConnectionManager,
-    agent: &Arc<Mutex<Agent>>,
-    configs: &[mcp_client::McpServerConfig],
-) {
-    let enabled: Vec<&mcp_client::McpServerConfig> =
-        configs.iter().filter(|c| !c.disabled).collect();
-    if enabled.is_empty() {
-        return;
-    }
-
-    let budget = enabled
-        .iter()
-        .map(|c| c.startup_timeout())
-        .max()
-        .unwrap_or_else(|| std::time::Duration::from_secs(30))
-        + std::time::Duration::from_secs(5);
-    let deadline = tokio::time::Instant::now() + budget;
-
-    loop {
-        let statuses = manager.statuses().await;
-        let settled = statuses
-            .iter()
-            .all(|(_, status)| !matches!(status, McpStatus::Pending));
-
-        if settled {
-            let registered = agent.lock().await.list_tools();
-            let mut all_ready = true;
-            for (name, status) in &statuses {
-                if !matches!(status, McpStatus::Connected) {
-                    continue;
-                }
-                // Discovery completes before a server reports `Connected`, so an
-                // empty tool list here means the server genuinely exposes none.
-                let discovered = match manager.get(name) {
-                    Some(handle) => handle.tool_names().await,
-                    None => continue,
-                };
-                if discovered.is_empty() {
-                    continue;
-                }
-                let prefix = format!("mcp__{name}__");
-                if !registered.iter().any(|t| t.starts_with(&prefix)) {
-                    all_ready = false;
-                    break;
-                }
-            }
-            if all_ready {
-                return;
-            }
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            warn!(
-                "MCP servers did not finish registering tools within {budget:?}; continuing without them"
-            );
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
 }
 
 #[cfg(test)]

@@ -145,11 +145,20 @@ pub struct McpGuidance {
     pub all: String,
     /// For a sub-agent with the read-only ones.
     pub read_only: String,
-    /// A short `<system-reminder>` of where to start, which rides with the
-    /// first prompt of every conversation that has the tools. The guidance
-    /// sits deep in a long system prompt; a model weighs what comes with its
-    /// task, and with the guidance alone it mostly searched with `grep`.
-    pub reminder: String,
+    /// Where to start with the tools.
+    pub reminder: ToolsReminder,
+}
+
+/// A short `<system-reminder>` of where to start with a server's tools, which
+/// rides with the first prompt of every conversation that has them. The
+/// guidance sits deep in a long system prompt; a model weighs what comes with
+/// its task, and with the guidance alone it mostly searched with `grep`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolsReminder {
+    pub text: String,
+    /// The tool it sends the model to first. The reminder waits while the
+    /// agent does not have it: its server may still be starting.
+    pub first_tool: String,
 }
 
 impl McpGuidance {

@@ -28,7 +28,7 @@ use crate::{
     stale_guard::StaleGuard,
     todo::TodoList,
     tool_disclosure::ToolDisclosureState,
-    tools::{ToolRegistry, builtin::*},
+    tools::{ToolRegistry, builtin::*, roster::ToolRoster},
     vision_fallback::VisionFallback,
     web_reader_client::WebReaderClient,
     web_search_client::WebSearchClient,
@@ -523,12 +523,12 @@ impl Agent {
 
     /// The reminder of where to start with the MCP tools this agent holds
     /// ([`crate::McpGuidance::reminder`]): it rides with the first prompt of
-    /// the conversation, and with the next one after compaction drops it.
-    /// `None`, or an empty text, adds none.
-    pub fn set_tools_reminder(&mut self, reminder: Option<String>) {
+    /// the conversation once the agent has the tools, and with the next one
+    /// after compaction drops it. `None`, or an empty text, adds none.
+    pub fn set_tools_reminder(&mut self, reminder: Option<crate::ToolsReminder>) {
         self.tool_ctx.tools_reminder = reminder
-            .filter(|text| !text.trim().is_empty())
-            .map(Arc::from);
+            .filter(|reminder| !reminder.text.trim().is_empty())
+            .map(Arc::new);
     }
 
     /// Guidance for the system prompt of a sub-agent that gets MCP tools —
@@ -1782,10 +1782,15 @@ impl Agent {
         // Where to start with the MCP tools, beside the first prompt and again
         // once compaction has dropped it.
         if let Some(reminder) = self.tool_ctx.tools_reminder.clone()
-            && !self.context.has_user_message(&reminder)
+            && self
+                .registry
+                .lock_or_recover()
+                .get(&reminder.first_tool)
+                .is_some()
+            && !self.context.has_user_message(&reminder.text)
         {
             self.context
-                .add_message(Message::user(reminder.to_string()));
+                .add_message(Message::user(reminder.text.clone()));
         }
         self.tool_ctx = ExecutableToolContext {
             prompt: Some(prompt),
@@ -1957,6 +1962,15 @@ impl Agent {
         self.context.build_history()
     }
 
+    /// A handle that adds and removes this agent's tools while it works.
+    #[must_use]
+    pub fn tool_roster(&self) -> ToolRoster {
+        ToolRoster::new(
+            Arc::clone(&self.registry),
+            self.tool_ctx.tool_disclosure.clone(),
+        )
+    }
+
     /// Register an arbitrary executable tool as a static tool.
     pub fn register_tool(&mut self, tool: Arc<dyn crate::agent_loop::types::ExecutableTool>) {
         self.registry.lock_or_recover().register(tool);
@@ -1970,26 +1984,7 @@ impl Agent {
         &mut self,
         tool: Arc<dyn crate::agent_loop::types::ExecutableTool>,
     ) {
-        let name = tool.tool_definition().name.clone();
-        let changed = {
-            let mut registry = self.registry.lock_or_recover();
-            let changed = registry
-                .get(&name)
-                .is_some_and(|known| known.tool_definition() != tool.tool_definition());
-            registry.register_dynamic(tool);
-            changed
-        };
-        if changed && let Some(disclosure) = &self.tool_ctx.tool_disclosure {
-            disclosure.lock_or_recover().redeliver(&name);
-        }
-    }
-
-    /// Remove a tool from the registry.
-    pub fn unregister_tool(
-        &mut self,
-        name: &str,
-    ) -> Option<Arc<dyn crate::agent_loop::types::ExecutableTool>> {
-        self.registry.lock_or_recover().unregister(name)
+        self.tool_roster().register_dynamic(tool);
     }
 
     /// Restrict the tool registry to only the named tools.
@@ -3866,11 +3861,11 @@ mod tests {
         parent.register_tool(Arc::new(tool("mcp__small__ping")));
         // A deferred server's preloaded tool: in the table, and read-only.
         parent.register_tool(Arc::new(Reading(tool("mcp__code__find"))));
-        let reminder = "<system-reminder>\nStart with the index.\n</system-reminder>";
+        let reminder = index_reminder();
         parent.set_subagent_mcp_guidance(Some(crate::McpGuidance {
             all: "# Devscriptor code intelligence\nUse it.".into(),
             read_only: "# Devscriptor code intelligence\nRead with it.".into(),
-            reminder: reminder.into(),
+            reminder: reminder.clone(),
         }));
         let mut profiles = ProfileRegistry::with_builtin_profiles();
         profiles.register(crate::Profile {
@@ -3899,7 +3894,7 @@ mod tests {
                 "{name}: held as preloaded"
             );
             assert!(child.context.system_prompt().contains("Use it."), "{name}");
-            assert_eq!(child.tool_ctx.tools_reminder.as_deref(), Some(reminder));
+            assert_eq!(child.tool_ctx.tools_reminder.as_deref(), Some(&reminder));
         }
         for name in ["explore", "plan"] {
             let child = spawn_with_profile(&ctx, &profiles.resolve(name).unwrap(), None);
@@ -3919,7 +3914,7 @@ mod tests {
             let prompt = child.context.system_prompt();
             assert!(prompt.contains("Read with it."), "{name}");
             assert!(!prompt.contains("Use it."), "{name}");
-            assert_eq!(child.tool_ctx.tools_reminder.as_deref(), Some(reminder));
+            assert_eq!(child.tool_ctx.tools_reminder.as_deref(), Some(&reminder));
         }
 
         let plain = spawn_with_profile(&ctx, &profiles.resolve("plain").unwrap(), None);
@@ -3944,13 +3939,21 @@ mod tests {
         );
     }
 
+    /// A reminder of where to start with a server's tools.
+    fn index_reminder() -> crate::ToolsReminder {
+        crate::ToolsReminder {
+            text: "<system-reminder>\nStart with the index.\n</system-reminder>".into(),
+            first_tool: "mcp__code__find".into(),
+        }
+    }
+
     /// The reminder of where to start with the MCP tools rides with the first
-    /// prompt of a conversation, before it, and only once; a context that
-    /// lost it, as a cleared or compacted one does, is told again. An empty
-    /// reminder adds nothing.
+    /// prompt of a conversation that has them, before it, and only once; a
+    /// context that lost it, as a cleared or compacted one does, is told
+    /// again. An empty reminder adds nothing.
     #[tokio::test]
-    async fn the_tools_reminder_rides_with_the_first_prompt() {
-        let reminder = "<system-reminder>\nStart with the index.\n</system-reminder>";
+    async fn the_tools_reminder_rides_with_the_first_prompt_that_has_them() {
+        let reminder = &index_reminder().text;
         let llm = MockLlm::new(Vec::new());
         let cancel = CancellationToken::new();
         let count = |agent: &Agent| {
@@ -3963,7 +3966,14 @@ mod tests {
         };
 
         let mut agent = Agent::new(std::env::temp_dir(), "sys");
-        agent.set_tools_reminder(Some(reminder.into()));
+        agent.set_tools_reminder(Some(index_reminder()));
+        agent.prompt(&llm, "early", &cancel).await.unwrap();
+        assert_eq!(count(&agent), 0, "the server is still starting");
+        agent.register_dynamic_tool(Arc::new(Loadable(Tool::new(
+            "mcp__code__find",
+            "",
+            serde_json::json!({"type": "object"}),
+        ))));
         agent.prompt(&llm, "first", &cancel).await.unwrap();
         assert_eq!(count(&agent), 1);
         let first = agent
@@ -3986,7 +3996,10 @@ mod tests {
         assert_eq!(count(&agent), 1, "told again once the context lost it");
 
         let mut blank = Agent::new(std::env::temp_dir(), "sys");
-        blank.set_tools_reminder(Some("  ".into()));
+        blank.set_tools_reminder(Some(crate::ToolsReminder {
+            text: "  ".into(),
+            ..index_reminder()
+        }));
         blank.prompt(&llm, "first", &cancel).await.unwrap();
         assert_eq!(blank.tool_ctx.tools_reminder, None);
     }
@@ -4038,7 +4051,7 @@ mod tests {
         parent.set_subagent_mcp_guidance(Some(crate::McpGuidance {
             all: "# Devscriptor code intelligence\nUse it.".into(),
             read_only: "# Devscriptor code intelligence\nRead with it.".into(),
-            reminder: "<system-reminder>\nStart with the index.\n</system-reminder>".into(),
+            reminder: index_reminder(),
         }));
         let profiles = ProfileRegistry::with_builtin_profiles();
         let coder = profiles.resolve("coder").unwrap();

@@ -182,7 +182,7 @@ back neither the old conversation nor the turns undone.
 | `/usage` | Show what the session's model requests used so far, its sub-agents' included: input tokens and how many the prompt cache served and took, output tokens, and the cost where the prices are known; then what the account has left (see [Usage and cost](#usage-and-cost)) |
 | `/context` | Show what the next request holds, part by part, in estimated tokens (scaled to how the model counted the requests it was sent, once it has replied) and as a share of the context window: the system prompt; the tools by source (built-in, each MCP server); your messages, Rusta's notes, replies, thinking and tool calls; each tool's results; media. It says where compaction starts, and which tools the model's cap leaves out |
 | `/mcp` | List the MCP servers and their state |
-| `/reload` | Read profiles, skills and instruction files again and rebuild the system prompt |
+| `/reload` | Read profiles, skills, instruction files and MCP servers again and rebuild the system prompt |
 | `/skill <name> [key=value …]` | Run a skill |
 | `/web <query>` | Search the web with the session's search backend |
 | `/goal create <objective> \| pause \| resume \| cancel` | Manage the session's goal |

@@ -208,6 +208,12 @@ tool_timeout_ms = 60000
 # `deferred = false`. Unset: a server defers only when it has more than 10
 # tools. Precedence: per-server > RUSTA_MCP_DEFAULT_DEFERRED > here > size rule.
 # default_deferred = true
+# How long a session waits for its servers when it starts, in ms; the tools of a
+# slower one join when it is ready. 0 does not wait. Unset: two seconds, or, in
+# a headless (-p) run, until every server has connected or failed.
+# startup_wait_ms = 2000
+# The largest message a spawned server may send, in bytes (default 32 MiB).
+# max_stdio_message_bytes = 33554432
 
 # A model's prices in US dollars per million tokens, for /usage, by model id.
 # They win over the prices Rusta knows (DeepSeek's, and Z.AI's and Kimi's
@@ -326,6 +332,8 @@ config type.
 | `RUSTA_MCP_STARTUP_TIMEOUT_MS` | Global MCP startup budget, overriding `[mcp]`. A per-server value still wins |
 | `RUSTA_MCP_TOOL_TIMEOUT_MS` | Global MCP per-tool-call budget, on the same terms |
 | `RUSTA_MCP_DEFAULT_DEFERRED` | Global default for loading MCP tools on demand (`1`/`true`/`yes`/`on`, or `0`/`false`/`no`/`off`), overriding `[mcp] default_deferred`. A per-server `deferred` still wins |
+| `RUSTA_MCP_STARTUP_WAIT_MS` | How long a session waits for its MCP servers when it starts, in milliseconds, overriding `[mcp] startup_wait_ms`; `0` does not wait. The tools of a slower server join when it is ready |
+| `RUSTA_MCP_MAX_STDIO_MESSAGE_BYTES` | The largest message a spawned MCP server may send, in bytes, overriding `[mcp] max_stdio_message_bytes`. Defaults to 33554432 (32 MiB) |
 | `RUSTA_PROJECT_CONTEXT_BUDGET_TOKENS` | Cap on the project instruction files (`AGENTS.md` and the like) in the system prompt, in tokens (default 8192). A file that does not fit is cut, and named in a warning |
 | `RUSTA_IMAGE_MAX_EDGE_PX` | Longest-edge ceiling for images sent to a vision model (default 2000). Non-positive or malformed values are ignored |
 | `RUSTA_IMAGE_READ_BYTE_BUDGET` | Raw-byte budget for one image `read_media` sends (default 262144; `0` sets none). Larger images are downsampled and re-encoded |

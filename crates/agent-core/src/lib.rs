@@ -59,7 +59,7 @@ pub use goal::{GoalBudgets, GoalManager, GoalStatus};
 pub use permissions::{
     ApprovalHook, ApprovalRequest, ApprovalResponse, PermissionEngine, PermissionMode,
 };
-pub use profile::{McpGuidance, McpTools, Profile, ProfileRegistry};
+pub use profile::{McpGuidance, McpTools, Profile, ProfileRegistry, ToolsReminder};
 pub use skills::{ActiveSkills, Skill, SkillRegistry, SkillType};
 pub use todo::{TodoItem, TodoList, TodoStatus};
 pub use user_hooks::{HookOutcome, UserHookEvent, UserHookRule, UserHooks};

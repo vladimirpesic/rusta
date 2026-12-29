@@ -391,7 +391,9 @@ usual. Your own config, `--config` and `RUSTA_CONFIG` are never gated.
   (`e`, "Exit", or just Enter) leaves them out.
 - **Changes.** Trust covers exactly the settings shown — the prompt says so — not
   the folder: if any of them changes, for example after a `git pull`, you are
-  asked again.
+  asked again. A session under way asks nothing: an MCP server the file gains or
+  changes [starts in it](mcp.md#starting-and-stopping) once `rusta trust` has
+  trusted the settings, whatever `RUSTA_TRUST_WORKSPACE` says.
 - **Headless runs** (`-p`) never ask. They leave the settings out and print what
   was left out on stderr.
 - **`RUSTA_TRUST_WORKSPACE=1`** (`--trust-workspace`) applies them for one run
