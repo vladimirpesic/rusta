@@ -10,7 +10,10 @@ use crate::errors::LlmError;
 /// 1. Dereference local `$ref` pointers (`#`, `#/$defs/X`, `#/definitions/X`).
 /// 2. Detect and preserve circular references (their definition buckets are kept).
 /// 3. Remove definition buckets that are no longer referenced.
-/// 4. Inject missing `type` fields and repair conflicting `enum`/`const` vs. `type`.
+/// 4. Make the root an object, and write `true` and `false` in place of a
+///    schema, and a list in `items`, in the forms the validator takes. Kimi
+///    answers a request carrying any of them with a 400, whichever tool it is.
+/// 5. Inject missing `type` fields and repair conflicting `enum`/`const` vs. `type`.
 pub fn normalize_kimi_tool_schema(schema: &Value) -> Result<Value, LlmError> {
     let mut dereferenced = deref_json_schema(schema.clone())?;
     ensure_kimi_property_types(&mut dereferenced)?;
@@ -59,6 +62,11 @@ fn resolve_node(
                     let resolved = resolve_node(root, target.clone(), visited)?;
                     visited.remove(ref_val);
 
+                    // `true` accepts anything, as the empty schema does.
+                    let resolved = match resolved {
+                        Value::Bool(true) => json!({}),
+                        other => other,
+                    };
                     // Merge sibling keywords; the local node takes precedence.
                     if let Value::Object(mut r_obj) = resolved {
                         for (k, v) in obj {
@@ -211,13 +219,105 @@ const CHILD_SCHEMA_SLOTS: &[(&str, SchemaSlotKind)] = &[
 ];
 
 fn ensure_kimi_property_types(schema: &mut Value) -> Result<(), LlmError> {
-    if !schema.is_object() {
+    let Some(root) = schema.as_object_mut() else {
         return Err(LlmError::SchemaNormalization(
             "JSON Schema root must normalize to an object".to_string(),
         ));
-    }
+    };
+    // A tool's arguments are an object, whatever its schema leaves unsaid.
+    root.insert("type".to_string(), json!("object"));
     normalize_property(schema);
     Ok(())
+}
+
+/// Slots where Kimi takes `true` and `false` as they are.
+const BOOLEAN_SLOTS: &[&str] = &[
+    "additionalItems",
+    "additionalProperties",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+];
+
+/// Write `node`'s boolean child schemas as objects: `true` as the empty
+/// schema, and `false` as one that nothing matches, or by leaving out what it
+/// rules out.
+fn replace_boolean_schemas(node: &mut Map<String, Value>) {
+    if let Some(properties) = node.get_mut("properties").and_then(Value::as_object_mut) {
+        let ruled_out: Vec<String> = properties
+            .iter()
+            .filter(|(_, schema)| **schema == json!(false))
+            .map(|(name, _)| name.clone())
+            .collect();
+        properties.retain(|name, _| !ruled_out.contains(name));
+        if let Some(required) = node.get_mut("required").and_then(Value::as_array_mut) {
+            required.retain(|name| !ruled_out.iter().any(|gone| name == gone));
+        }
+    }
+    for union in ["anyOf", "oneOf"] {
+        if let Some(branches) = node.get_mut(union).and_then(Value::as_array_mut) {
+            branches.retain(|branch| *branch != json!(false));
+        }
+    }
+    let as_object = |child: &mut Value| match child {
+        Value::Bool(true) => *child = json!({}),
+        Value::Bool(false) => *child = json!({ "not": {} }),
+        _ => {}
+    };
+    for &(key, kind) in CHILD_SCHEMA_SLOTS {
+        if BOOLEAN_SLOTS.contains(&key) {
+            continue;
+        }
+        match (kind, node.get_mut(key)) {
+            (SchemaSlotKind::Map, Some(Value::Object(children))) => {
+                children.values_mut().for_each(as_object);
+            }
+            (SchemaSlotKind::Array, Some(Value::Array(children))) => {
+                children.iter_mut().for_each(as_object);
+            }
+            (SchemaSlotKind::Single, Some(child)) => as_object(child),
+            _ => {}
+        }
+    }
+}
+
+/// Write `node`'s `items` as the one schema Kimi takes: a list of them, one
+/// for each position, becomes `prefixItems`, and `true` and `false` a limit
+/// on the length or nothing.
+fn normalize_items(node: &mut Map<String, Value>) {
+    match node.get("items") {
+        Some(Value::Array(_)) => {
+            let positions = node.remove("items").unwrap_or_default();
+            node.entry("prefixItems").or_insert(positions);
+            match node.remove("additionalItems") {
+                Some(Value::Bool(false)) => forbid_more_items(node),
+                Some(rest @ Value::Object(_)) => {
+                    node.insert("items".to_string(), rest);
+                }
+                _ => {}
+            }
+        }
+        Some(Value::Bool(true)) => {
+            node.remove("items");
+        }
+        Some(Value::Bool(false)) => {
+            node.remove("items");
+            forbid_more_items(node);
+        }
+        _ => {}
+    }
+}
+
+/// Limit an array to the positions its `prefixItems` name.
+fn forbid_more_items(node: &mut Map<String, Value>) {
+    let positions = node
+        .get("prefixItems")
+        .and_then(Value::as_array)
+        .map_or(0, |items| items.len() as u64);
+    let limit = node
+        .get("maxItems")
+        .and_then(Value::as_u64)
+        .map_or(positions, |limit| limit.min(positions));
+    node.insert("maxItems".to_string(), json!(limit));
 }
 
 fn recurse_schema(node: &mut Value) {
@@ -271,11 +371,11 @@ fn visit_child_schemas(node: &mut Value, mut visit: impl FnMut(&mut Value)) {
 }
 
 fn normalize_property(node: &mut Value) {
-    if !node.is_object() {
+    let Some(obj) = node.as_object_mut() else {
         return;
-    }
-
-    let obj = node.as_object_mut().expect("checked is_object");
+    };
+    normalize_items(obj);
+    replace_boolean_schemas(obj);
     let has_type = obj.contains_key("type");
     let skip = has_any_key(obj, TYPE_COMPLETION_SKIP_KEYS);
 
@@ -516,6 +616,139 @@ mod tests {
         });
         let normalized = normalize_kimi_tool_schema(&schema).unwrap();
         assert_eq!(normalized["properties"]["note"]["type"], "string");
+    }
+
+    /// `true` takes anything, so it becomes the untyped leaf it stands for;
+    /// `false` takes nothing, so the property goes, and is no longer required.
+    #[test]
+    fn boolean_properties_become_schemas() {
+        let normalized = normalize_kimi_tool_schema(&json!({
+            "type": "object",
+            "properties": {
+                "any": true,
+                "none": false,
+                "by_ref": { "$ref": "#/$defs/Any", "description": "Whatever fits" },
+                "open": { "type": "object", "additionalProperties": true }
+            },
+            "required": ["any", "none"],
+            "$defs": { "Any": true }
+        }))
+        .unwrap();
+        assert_eq!(
+            normalized,
+            json!({
+                "type": "object",
+                "properties": {
+                    "any": { "type": "string" },
+                    "by_ref": { "type": "string", "description": "Whatever fits" },
+                    "open": { "type": "object", "additionalProperties": true }
+                },
+                "required": ["any"]
+            })
+        );
+    }
+
+    /// Booleans in the other places a schema can stand.
+    #[test]
+    fn boolean_subschemas_become_schemas_everywhere() {
+        let normalized = normalize_kimi_tool_schema(&json!({
+            "type": "object",
+            "patternProperties": { "^x-": true },
+            "propertyNames": false,
+            "properties": {
+                "choice": { "anyOf": [{ "type": "integer" }, false, true] }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            normalized["patternProperties"]["^x-"],
+            json!({ "type": "string" })
+        );
+        assert!(normalized["propertyNames"]["not"].is_object());
+        assert_eq!(
+            normalized["properties"]["choice"]["anyOf"],
+            json!([{ "type": "integer" }, { "type": "string" }])
+        );
+    }
+
+    /// `items` is one schema: a list of them names positions, `true` says
+    /// nothing, and `false` ends the array there.
+    #[test]
+    fn items_is_written_as_one_schema() {
+        let items = |array: Value| {
+            normalize_kimi_tool_schema(&json!({
+                "type": "object",
+                "properties": { "list": array }
+            }))
+            .unwrap()["properties"]["list"]
+                .clone()
+        };
+        assert_eq!(
+            items(json!({ "type": "array", "items": true })),
+            json!({ "type": "array" })
+        );
+        assert_eq!(
+            items(json!({ "items": [{ "type": "string" }, true] })),
+            json!({
+                "type": "array",
+                "prefixItems": [{ "type": "string" }, { "type": "string" }]
+            })
+        );
+        assert_eq!(
+            items(json!({
+                "type": "array",
+                "items": [{ "type": "string" }],
+                "additionalItems": { "type": "integer" }
+            })),
+            json!({
+                "type": "array",
+                "prefixItems": [{ "type": "string" }],
+                "items": { "type": "integer" }
+            })
+        );
+        assert_eq!(
+            items(json!({
+                "type": "array",
+                "prefixItems": [{ "type": "string" }, { "type": "integer" }],
+                "items": false
+            })),
+            json!({
+                "type": "array",
+                "prefixItems": [{ "type": "string" }, { "type": "integer" }],
+                "maxItems": 2
+            })
+        );
+        assert_eq!(
+            items(json!({
+                "type": "array",
+                "items": [{ "type": "string" }],
+                "additionalItems": false,
+                "maxItems": 5
+            }))["maxItems"],
+            json!(1)
+        );
+    }
+
+    /// The root is an object, though a union or an empty schema does not say so.
+    #[test]
+    fn the_root_is_an_object() {
+        let union = normalize_kimi_tool_schema(&json!({
+            "oneOf": [
+                { "type": "object", "properties": { "a": { "type": "string" } } },
+                { "type": "object", "properties": { "b": { "type": "string" } } }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(union["type"], "object");
+        assert_eq!(union["oneOf"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            normalize_kimi_tool_schema(&json!({})).unwrap(),
+            json!({ "type": "object" })
+        );
+        assert_eq!(
+            normalize_kimi_tool_schema(&json!({ "type": ["object", "null"] })).unwrap(),
+            json!({ "type": "object" })
+        );
     }
 
     #[test]
