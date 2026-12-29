@@ -15,6 +15,7 @@ use std::io::Cursor;
 use base64::Engine;
 
 use crate::message::{ContentPart, Message};
+use crate::video_duration::video_seconds;
 
 /// Image formats every OpenAI-compatible vision endpoint is expected to take.
 pub const BASELINE_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -83,6 +84,9 @@ pub struct MediaPolicy {
     /// full resolution, and one already in the history is replaced with a
     /// note.
     pub max_image_edge_px: Option<u32>,
+    /// The seconds of video one request may carry in all, where the provider
+    /// limits them.
+    pub max_video_seconds: Option<u32>,
 }
 
 impl MediaPolicy {
@@ -93,6 +97,7 @@ impl MediaPolicy {
             hint: "the current model does not take video input",
         },
         max_image_edge_px: None,
+        max_video_seconds: None,
     };
 
     /// The common case: the baseline image formats, no video.
@@ -102,6 +107,7 @@ impl MediaPolicy {
             hint: "the current model does not take video input",
         },
         max_image_edge_px: None,
+        max_video_seconds: None,
     };
 
     /// Whether the model takes images at all.
@@ -278,6 +284,53 @@ pub fn apply_request_media_budget(messages: &mut [Message]) -> usize {
     dropped
 }
 
+/// Keep the video of one request within `limit` seconds: the newest videos stay
+/// while they fit, and from the first that does not on, the older ones are
+/// replaced with a note. Returns how many were dropped.
+///
+/// A video whose length its file does not say ([`video_seconds`]) counts for
+/// nothing: whether it fits is the provider's to answer.
+pub fn apply_video_duration_limit(messages: &mut [Message], limit: u32) -> usize {
+    let limit = f64::from(limit);
+    let mut total = 0.0;
+    let mut dropped = 0;
+    let videos = messages
+        .iter_mut()
+        .rev()
+        .flat_map(|message| message.content.iter_mut().rev())
+        .filter(|part| matches!(part, ContentPart::VideoUrl { .. }));
+    for part in videos {
+        if total <= limit {
+            total += media_url(part)
+                .and_then(parse_data_url)
+                .and_then(|(_, data)| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(data.trim())
+                        .ok()
+                })
+                .and_then(|bytes| video_seconds(&bytes))
+                .unwrap_or(0.0);
+        }
+        if total > limit {
+            *part = omitted(
+                "video",
+                &format!(
+                    "the videos of one request may last {limit} seconds in all; cut the part \
+                     that matters and read that"
+                ),
+            );
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            "conversation video exceeded the {limit} seconds one request may carry; {dropped} \
+             video(s) were omitted from this request, the older ones first"
+        );
+    }
+    dropped
+}
+
 /// A file extension for `mime`, for naming saved media; `bin` when unknown.
 #[must_use]
 pub fn extension_for_mime(mime: &str) -> &'static str {
@@ -387,6 +440,7 @@ mod tests {
             image_mimes: GLM_IMAGE_MIMES,
             video: VideoSupport::Inline,
             max_image_edge_px: None,
+            max_video_seconds: None,
         };
         assert!(glm.accepts_image("image/webp"));
         assert!(!glm.accepts_image("image/bmp"));
@@ -423,6 +477,7 @@ mod tests {
             image_mimes: DEEPSEEK_IMAGE_MIMES,
             video: VideoSupport::Unsupported { hint: "no video" },
             max_image_edge_px: Some(DEEPSEEK_MAX_IMAGE_EDGE_PX),
+            max_video_seconds: None,
         };
         let mut messages = history();
         assert_eq!(normalize_for_policy(&mut messages, &deepseek), 1);
@@ -441,6 +496,44 @@ mod tests {
             normalize_for_policy(&mut messages, &MediaPolicy::BASELINE_VISION),
             0
         );
+    }
+
+    /// The newest videos stay while they fit the limit, and every older one
+    /// from there on gives way to a note. A video of unknown length counts for
+    /// nothing.
+    #[test]
+    fn older_videos_give_way_to_the_duration_limit() {
+        use crate::video_duration::tests::mp4_lasting;
+        let lasting = |seconds| {
+            let data = base64::engine::general_purpose::STANDARD.encode(mp4_lasting(seconds));
+            video(&format!("data:video/mp4;base64,{data}"))
+        };
+        let shown = |messages: &[Message]| -> Vec<bool> {
+            messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .map(|part| matches!(part, ContentPart::VideoUrl { .. }))
+                .collect()
+        };
+        let mut messages = vec![
+            user_with(vec![lasting(10)]),
+            user_with(vec![lasting(300), lasting(250)]),
+            user_with(vec![video("data:video/mp4;base64,AAAA"), lasting(250)]),
+        ];
+        assert_eq!(apply_video_duration_limit(&mut messages, 500), 2);
+        assert_eq!(shown(&messages), [false, false, true, true, true]);
+        let ContentPart::Text { text } = &messages[0].content[0] else {
+            panic!("a note stands in for the video");
+        };
+        assert!(
+            text.starts_with("[video omitted: the videos of one request may last 500 seconds"),
+            "{text}"
+        );
+
+        let mut alone = vec![user_with(vec![lasting(501)])];
+        assert_eq!(apply_video_duration_limit(&mut alone, 500), 1);
+        let mut fits = vec![user_with(vec![lasting(500)])];
+        assert_eq!(apply_video_duration_limit(&mut fits, 500), 0);
     }
 
     /// What a provider cannot take becomes a note; what it can stays.
@@ -464,6 +557,7 @@ mod tests {
                 hint: "use the analyze_video tool",
             },
             max_image_edge_px: None,
+            max_video_seconds: None,
         };
         assert_eq!(normalize_for_policy(&mut messages, &policy), 3);
         let parts = &messages[0].content;

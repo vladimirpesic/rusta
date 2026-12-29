@@ -9,19 +9,17 @@
 //! wrong is the single most common way to be locked out, so the pairing lives in
 //! one table rather than being spread across `main`, `doctor`, and the docs.
 //!
-//! Every URL and model id below was verified against the live APIs:
+//! Where the ids and URLs below come from:
 //!
-//! * Kimi's subscription endpoint serves `kimi-for-coding` (K2.8 Preview),
-//!   `kimi-for-coding-highspeed`, `k3`, `k3-256k`, `k3.1-pro` and
-//!   `k3.1-pro-highspeed` (its `/models` list, read live and cached — see
-//!   `kimi.rs`), and the pay-per-token platform names its models by version
-//!   (`kimi-k3.1-pro`, …), so the two defaults differ. The subscription has
-//!   two hosts: `api.kimi.com` (mainland accounts) and `api.kimi.ai` (global
-//!   accounts), see [`KIMI_CODING_HOSTS`].
-//! * Z.AI serves GLM-5.4 on the GLM Coding Plan and refuses it to a
-//!   pay-per-token key (`1220`), though every endpoint's model list names it.
-//!   `glm-5.3` is served on all four endpoints. So the Coding Plan's default
-//!   is `glm-5.4`, and pay-per-token's `glm-5.3`.
+//! * Kimi's subscription endpoint serves the short ids — `k3.2-flash`,
+//!   `k3.1-pro`, `k3`, … (its `/models` list, read live and cached — see
+//!   `kimi.rs`) — and the pay-per-token platform the long ones
+//!   (`kimi-k3.2-flash`, `kimi-k3.1-pro`, …), so the two defaults differ in
+//!   spelling. The subscription has two hosts: `api.kimi.com` (mainland
+//!   accounts) and `api.kimi.ai` (global accounts), see
+//!   [`KIMI_CODING_HOSTS`].
+//! * Z.AI documents `glm-5.4` for its Model API and for the GLM Coding Plan,
+//!   so it is the default of both.
 //!
 //! Z.AI's Anthropic endpoint (`/api/anthropic`) is deliberately absent: it
 //! speaks the Anthropic Messages protocol for Claude Code, and Rusta is an
@@ -154,20 +152,17 @@ pub fn base_url(provider: &str, billing: Billing, region: Region) -> Option<&'st
 /// The default model `provider` serves on `billing`: the one its vendor
 /// recommends for coding.
 ///
-/// Kimi names its models differently at each door, so the billing decides
-/// the id. On the Coding Plan, `kimi-for-coding` (K2.8 Preview) runs with a
-/// 1M window on every plan that includes coding, while K3.1 Pro needs Pro
-/// for its 1M window and is not on the legacy Andante plan. On the platform,
-/// every key reaches `kimi-k3.1-pro` once its account has topped up at least
-/// $1, the K2 series is closed to new accounts, and the platform points
-/// every migration at `kimi-k3.1-pro`.
+/// Kimi names its models differently at each door, so the billing decides the
+/// id of K3.2 Flash, the default of both. On the Coding Plan it runs with a 1M
+/// window on every plan that includes coding, while K3.1 Pro needs Pro for its
+/// 1M window and is not on the legacy Andante plan. On the platform it costs a
+/// seventh of K3.1 Pro's price.
 #[must_use]
 pub fn default_model(provider: &str, billing: Billing) -> Option<&'static str> {
     Some(match (provider, billing) {
-        ("kimi", Billing::Subscription) => "kimi-for-coding",
-        ("kimi", Billing::Api) => "kimi-k3.1-pro",
-        ("glm" | "zai", Billing::Subscription) => "glm-5.4",
-        ("glm" | "zai", Billing::Api) => "glm-5.3",
+        ("kimi", Billing::Subscription) => "k3.2-flash",
+        ("kimi", Billing::Api) => "kimi-k3.2-flash",
+        ("glm" | "zai", _) => "glm-5.4",
         ("openai", _) => "gpt-4o-mini",
         ("deepseek", _) => "deepseek-flash",
         _ => return None,
@@ -297,27 +292,20 @@ mod tests {
         }
     }
 
-    /// The defaults are the models each vendor recommends, and they are the
-    /// ones each endpoint actually serves. Verified against the live
-    /// `/models` catalogues.
+    /// The defaults are models each endpoint serves under that id.
     #[test]
     fn defaults_are_the_recommended_models() {
-        // Kimi names its models differently at each door: K2.8 Preview on
-        // the Coding Plan, K3.1 Pro by version on the platform.
+        // Kimi names K3.2 Flash differently at each door.
         assert_eq!(
             default_model("kimi", Billing::Subscription),
-            Some("kimi-for-coding")
+            Some("k3.2-flash")
         );
-        assert_eq!(default_model("kimi", Billing::Api), Some("kimi-k3.1-pro"));
+        assert_eq!(default_model("kimi", Billing::Api), Some("kimi-k3.2-flash"));
 
-        // Z.AI serves GLM-5.4 on the Coding Plan only; a pay-per-token key
-        // runs GLM-5.3.
         for provider in ["glm", "zai"] {
-            assert_eq!(
-                default_model(provider, Billing::Subscription),
-                Some("glm-5.4")
-            );
-            assert_eq!(default_model(provider, Billing::Api), Some("glm-5.3"));
+            for billing in [Billing::Subscription, Billing::Api] {
+                assert_eq!(default_model(provider, billing), Some("glm-5.4"));
+            }
         }
 
         // DeepSeek is pay-as-you-go only; V4.1-Flash is the default on either
@@ -507,7 +495,7 @@ mod tests {
         assert_eq!(billing, Billing::Subscription);
         assert_eq!(region, Region::Global);
 
-        assert_eq!(default_model("kimi", billing), Some("kimi-for-coding"));
+        assert_eq!(default_model("kimi", billing), Some("k3.2-flash"));
         assert_eq!(
             base_url("kimi", billing, region),
             Some("https://api.kimi.com/coding/v1")

@@ -2,19 +2,15 @@
 //! `POST {host}/v1/tools/fetch`, authenticated with the API key and billed
 //! per successful request (api-docs.deepseek.com/guides/search).
 
-use std::time::Duration;
-
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::errors::LlmError;
-use crate::providers::kimi_services::SearchHit;
+use crate::providers::web_tools::{
+    FETCH_TIMEOUT, SEARCH_TIMEOUT, SearchHit, bounded_line, cut_at_word, one_line, post_json,
+    titled_page,
+};
 
-/// A search may take this long.
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
-/// A fetch reads the page, so it gets longer.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest query, or question behind it, the Search API takes, in
 /// characters.
 const MAX_QUERY_CHARS: usize = 128;
@@ -99,7 +95,13 @@ impl DeepseekTools {
         if !question.is_empty() {
             request["ori_question"] = json!(question);
         }
-        let body: SearchResponse = self.post("search", request, SEARCH_TIMEOUT).await?;
+        let body: SearchResponse = post_json(
+            self.request("search"),
+            "DeepSeek search",
+            &request,
+            SEARCH_TIMEOUT,
+        )
+        .await?;
         Ok(body
             .results
             .into_iter()
@@ -118,54 +120,26 @@ impl DeepseekTools {
     /// `\- item`, `\.`), which hides the page's headings and lists; those
     /// escapes are undone (`unescape_markdown`).
     pub async fn fetch(&self, url: &str) -> Result<String, LlmError> {
-        let page: FetchResponse = self
-            .post("fetch", json!({ "url": url }), FETCH_TIMEOUT)
-            .await?;
+        let page: FetchResponse = post_json(
+            self.request("fetch"),
+            "DeepSeek fetch",
+            &json!({ "url": url }),
+            FETCH_TIMEOUT,
+        )
+        .await?;
         if page.content.trim().is_empty() {
             return Err(LlmError::Provider(format!(
                 "DeepSeek fetch gave no content for {url}"
             )));
         }
-        let content = unescape_markdown(&page.content);
-        let title = page.title.trim();
-        if title.is_empty() || content.trim_start().starts_with('#') {
-            Ok(content)
-        } else {
-            Ok(format!("# {title}\n\n{content}"))
-        }
+        Ok(titled_page(&page.title, unescape_markdown(&page.content)))
     }
 
-    /// POST `body` to the tool `tool`, and read its answer. A failure names
-    /// the status and DeepSeek's own message.
-    async fn post<T: serde::de::DeserializeOwned>(
-        &self,
-        tool: &str,
-        body: Value,
-        timeout: Duration,
-    ) -> Result<T, LlmError> {
-        let response = self
-            .client
+    /// A request to the tool `tool`.
+    fn request(&self, tool: &str) -> reqwest::RequestBuilder {
+        self.client
             .post(format!("{}/{tool}", self.tools_url))
             .bearer_auth(&self.api_key)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .timeout(timeout)
-            .json(&body)
-            .send()
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            let message = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|error| error["error"]["message"].as_str().map(str::to_string))
-                .unwrap_or(text);
-            return Err(LlmError::Provider(
-                format!("DeepSeek {tool} failed: HTTP {status}. {message}")
-                    .trim()
-                    .to_string(),
-            ));
-        }
-        Ok(response.json().await?)
     }
 }
 
@@ -175,37 +149,14 @@ fn bounded_query(query: &str) -> &str {
 }
 
 /// A result's text for the model: its summary, or its snippet without one,
-/// on one line and within [`MAX_SNIPPET_CHARS`], with an ellipsis where it
-/// was cut.
+/// on one line and within [`MAX_SNIPPET_CHARS`].
 fn model_snippet(summary: &str, snippet: &str) -> String {
     let text = if summary.trim().is_empty() {
         snippet
     } else {
         summary
     };
-    let line = one_line(text);
-    let cut = cut_at_word(&line, MAX_SNIPPET_CHARS);
-    if cut.len() < line.len() {
-        format!("{cut}…")
-    } else {
-        line
-    }
-}
-
-/// `text` on one line, each run of whitespace a single space.
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// `text` within `max` characters, cut at the last whitespace before the
-/// limit when there is one.
-fn cut_at_word(text: &str, max: usize) -> &str {
-    let Some((cut, _)) = text.char_indices().nth(max) else {
-        return text;
-    };
-    let head = &text[..cut];
-    head.rfind(char::is_whitespace)
-        .map_or(head, |space| head[..space].trim_end())
+    bounded_line(text, MAX_SNIPPET_CHARS)
 }
 
 /// `markdown` without the backslash before each punctuation mark, outside
@@ -369,12 +320,11 @@ mod tests {
         );
     }
 
-    /// A result's text is put on one line and cut at a word, marked so.
+    /// A result's text is its summary, or its snippet without one, within
+    /// the limit.
     #[test]
-    fn a_long_summary_is_one_line_and_cut() {
-        let summary = format!("# Title\n...\n{}", "word ".repeat(400));
-        let snippet = model_snippet(&summary, "short");
-        assert!(!snippet.contains('\n'));
+    fn a_result_reads_as_its_summary() {
+        let snippet = model_snippet(&"word ".repeat(400), "short");
         assert!(snippet.ends_with("word…"), "{snippet}");
         assert!(snippet.chars().count() <= MAX_SNIPPET_CHARS + 1);
         assert_eq!(model_snippet("  ", "Only  a\nsnippet."), "Only a snippet.");

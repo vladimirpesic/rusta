@@ -212,6 +212,7 @@ impl OpenAiCompatProvider {
                 }
             },
             max_image_edge_px: None,
+            max_video_seconds: None,
         }
     }
 

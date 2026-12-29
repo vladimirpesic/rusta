@@ -18,12 +18,10 @@ const GLM_VIDEO_HINT: &str = "this GLM model does not take video; GLM-5.4 and GL
 
 /// What the GLM Coding Plan does with a model id.
 ///
-/// Z.AI's devpack overview says the plan serves GLM-5.3 and GLM-5.3-Flash, and
-/// routes GLM-5.2/5.1 to GLM-5.3 and GLM-4.7 to GLM-5.3-Flash. Z.AI announced
-/// GLM-5.4 for every Coding Plan, the plan's model list names it, and Z.AI
-/// refuses it to a pay-per-token key. The rest of this table is from probing
-/// the Coding Plan endpoint, which reports the model that answered in each
-/// response.
+/// Z.AI's devpack overview says the plan serves GLM-5.4, GLM-5.3 and
+/// GLM-5.3-Flash, and routes GLM-5.2/5.1 to GLM-5.3 and GLM-4.7 to
+/// GLM-5.3-Flash. The rest of this table is from probing the Coding Plan
+/// endpoint, which reports the model that answered in each response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodingPlanModel {
     /// One of the models the plan serves under their own names
@@ -58,10 +56,6 @@ impl GlmChatProvider {
     /// default first.
     pub const CODING_PLAN_MODELS: [&'static str; 3] = ["glm-5.4", "glm-5.3", "glm-5.3-flash"];
 
-    /// The models Z.AI serves on the Coding Plan and refuses to a
-    /// pay-per-token key with `1220`.
-    pub const CODING_PLAN_ONLY: [&'static str; 1] = ["glm-5.4"];
-
     /// [`CODING_PLAN_MODELS`](Self::CODING_PLAN_MODELS) as a choice in a
     /// sentence: `glm-5.4, glm-5.3 or glm-5.3-flash`.
     #[must_use]
@@ -71,13 +65,6 @@ impl GlmChatProvider {
             Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
             None => String::new(),
         }
-    }
-
-    /// Whether Z.AI refuses `model` to a pay-per-token key, serving it on the
-    /// Coding Plan only.
-    #[must_use]
-    pub fn is_coding_plan_only(model: &str) -> bool {
-        Self::CODING_PLAN_ONLY.contains(&model.to_lowercase().as_str())
     }
 
     /// Functions one request may declare. Z.AI's OpenAPI: "A max of 128
@@ -193,9 +180,8 @@ impl GlmChatProvider {
     }
 
     /// Reword a refusal that names a model the plan lacks, so it says what
-    /// to use instead; a pay-per-token refusal of a Coding Plan model, so it
-    /// says where the model is served; and the empty balance a pay-per-token
-    /// endpoint reports, so it says when the key is a Coding Plan's.
+    /// to use instead, and the empty balance a pay-per-token endpoint reports,
+    /// so it says when the key is a Coding Plan's.
     fn explain_refusal(&self, error: LlmError) -> LlmError {
         let LlmError::ApiBusinessError { code, message } = error else {
             return error;
@@ -213,13 +199,6 @@ impl GlmChatProvider {
                 format!(
                     "{model} is not part of the GLM Coding Plan, so Z.AI bills it per token, and \
                      the account has no balance for it; use {use_instead}. Z.AI: {message}"
-                )
-            }
-            "1220" if !self.coding_plan && Self::is_coding_plan_only(model) => {
-                format!(
-                    "Z.AI serves {model} on the GLM Coding Plan and refuses it to a \
-                     pay-per-token key: use glm-5.3, or a Coding Plan key with --billing \
-                     subscription. Z.AI: {message}"
                 )
             }
             // Z.AI bills a key by its type, but an older key made for an
@@ -263,7 +242,6 @@ impl GlmChatProvider {
                 ("glm-5.3-flash", 1_048_576),
                 ("glm-5.3-flashx", 1_048_576),
                 ("glm-5.3-flashx-legal", 1_048_576),
-                // Z.AI documents no window for GLM-5.4; it is GLM-5.3's.
                 ("glm-5.4", 1_048_576),
             ]
             .into_iter()
@@ -512,6 +490,7 @@ impl GlmChatProvider {
                     hint: GLM_VIDEO_HINT,
                 },
                 max_image_edge_px: None,
+                max_video_seconds: None,
             };
         }
         MediaPolicy {
@@ -524,6 +503,7 @@ impl GlmChatProvider {
                 }
             },
             max_image_edge_px: None,
+            max_video_seconds: None,
         }
     }
 
@@ -612,12 +592,7 @@ impl ChatProvider for GlmChatProvider {
         if self.coding_plan {
             Self::coding_plan_models()
         } else {
-            // A pay-per-token key is refused the models the Coding Plan alone
-            // serves.
             Self::known_models_static()
-                .into_iter()
-                .filter(|model| !Self::is_coding_plan_only(&model.id))
-                .collect()
         }
     }
 
@@ -1172,51 +1147,6 @@ mod tests {
         assert_eq!(extra["reasoning_effort"], json!("low"));
     }
 
-    /// A pay-per-token key is refused GLM-5.4 with `1220`; the error says the
-    /// model is the Coding Plan's and what to use instead.
-    #[tokio::test]
-    async fn a_pay_per_token_refusal_of_a_coding_plan_model_says_where_it_is_served() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
-                "error": {
-                    "code": "1220",
-                    "message": "You do not have permission to access glm-5.4"
-                }
-            })))
-            .mount(&server)
-            .await;
-        let provider = provider_at("glm-5.4", &server.uri()).with_coding_plan(false);
-        let result = provider
-            .generate(
-                None,
-                &[],
-                &[Message::user("hi")],
-                GenerateOptions {
-                    stream: false,
-                    ..Default::default()
-                },
-            )
-            .await;
-        let Err(LlmError::ApiBusinessError { code, message }) = result else {
-            panic!("a permission refusal is a business error");
-        };
-        assert_eq!(code, "1220");
-        assert!(
-            message.contains("serves glm-5.4 on the GLM Coding Plan"),
-            "{message}"
-        );
-        assert!(message.contains("use glm-5.3"), "{message}");
-        assert!(
-            message.contains("You do not have permission to access glm-5.4"),
-            "Z.AI's own words are kept: {message}"
-        );
-    }
-
     // ---- GLM-5.3-Flash ----------------------------------------------------
 
     /// GLM-5.3-Flash is a GLM-5.3 in every text respect — 1M window, thinking
@@ -1352,11 +1282,9 @@ mod tests {
         let api = provider_at("glm-5.3", "https://api.z.ai/api/paas/v4");
         let catalogue = api.known_models();
         assert!(catalogue.len() > 10);
-        assert!(
-            catalogue.iter().all(|model| model.id != "glm-5.4"),
-            "a pay-per-token key is refused glm-5.4"
-        );
-        assert!(catalogue.iter().any(|model| model.id == "glm-5.3"));
+        for model in ["glm-5.4", "glm-5.3", "glm-5.3-flash"] {
+            assert!(catalogue.iter().any(|known| known.id == model), "{model}");
+        }
     }
 
     /// Custom headers reach the wire, below the provider's own.

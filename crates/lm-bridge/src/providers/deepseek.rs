@@ -190,6 +190,7 @@ fn media_policy(info: &DeepseekModelInfo) -> MediaPolicy {
                 hint: "the current DeepSeek model does not take image or video input",
             },
             max_image_edge_px: None,
+            max_video_seconds: None,
         };
     }
     MediaPolicy {
@@ -198,6 +199,7 @@ fn media_policy(info: &DeepseekModelInfo) -> MediaPolicy {
             hint: "no DeepSeek model takes video input",
         },
         max_image_edge_px: Some(DEEPSEEK_MAX_IMAGE_EDGE_PX),
+        max_video_seconds: None,
     }
 }
 

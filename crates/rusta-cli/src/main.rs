@@ -349,6 +349,13 @@ async fn main() -> anyhow::Result<()> {
 
     let timeouts = resolve_timeouts(&cli);
     let provider = build_provider(&cli, timeouts)?;
+    for notice in provider_defaults::retirement_notices(
+        &provider_for_mcp,
+        Some(provider.model_name()),
+        &config.subagent,
+    ) {
+        eprintln!("warning: {notice}");
+    }
     // Keep the capability catalogue current for the next provider built.
     match provider.name() {
         "kimi" => refresh_catalog::<KimiModelInfo>(&cli, "kimi"),

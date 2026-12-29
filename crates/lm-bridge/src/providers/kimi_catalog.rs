@@ -47,7 +47,10 @@ pub struct EffortLadder {
 }
 
 impl EffortLadder {
-    /// The ladder Kimi and DeepSeek share: `low`, `high`, `max`.
+    /// Every level a vendor names, lowest first.
+    const ORDER: [&'static str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+    /// The ladder most Kimi and DeepSeek models have: `low`, `high`, `max`.
     #[must_use]
     pub fn standard(default: &str) -> Self {
         Self {
@@ -56,20 +59,36 @@ impl EffortLadder {
         }
     }
 
-    /// The accepted level nearest `level` (one of `low`, `high`, `max`):
-    /// `level` itself when accepted, else the highest accepted level below
-    /// it, else the lowest accepted level.
+    /// The ladder with every level, `low` to `max`.
+    #[must_use]
+    pub fn full(default: &str) -> Self {
+        Self {
+            valid: Self::ORDER.map(String::from).to_vec(),
+            default: Some(default.to_string()),
+        }
+    }
+
+    /// The accepted level nearest `level` (one of `low`, `medium`, `high`,
+    /// `xhigh`, `max`): `level` itself when accepted. A model without the
+    /// in-between levels runs `medium` as `high` and `xhigh` as `max`, as
+    /// Kimi's effort mapping has it; anything else falls to the highest
+    /// accepted level below it, else to the lowest accepted level.
     #[must_use]
     pub fn nearest(&self, level: &str) -> Option<&str> {
-        const ORDER: [&str; 3] = ["low", "high", "max"];
-        if self.valid.iter().any(|v| v == level) {
-            return self.valid.iter().find(|v| *v == level).map(String::as_str);
+        let accepted = |wanted: &str| self.valid.iter().find(|valid| *valid == wanted);
+        let folded = match level {
+            "medium" => Some("high"),
+            "xhigh" => Some("max"),
+            _ => None,
+        };
+        if let Some(found) = accepted(level).or_else(|| folded.and_then(accepted)) {
+            return Some(found);
         }
-        let rank = ORDER.iter().position(|l| *l == level)?;
-        ORDER[..rank]
+        let rank = Self::ORDER.iter().position(|known| *known == level)?;
+        Self::ORDER[..rank]
             .iter()
             .rev()
-            .find_map(|below| self.valid.iter().find(|v| v == below))
+            .find_map(|below| accepted(below))
             .or_else(|| self.valid.first())
             .map(String::as_str)
     }
@@ -89,6 +108,10 @@ pub struct KimiModelInfo {
     pub dynamic_tools: bool,
     /// The levels `thinking.effort` accepts; `None` when it takes none.
     pub efforts: Option<EffortLadder>,
+    /// Kimi lists the model behind its current ones, as it does a model about
+    /// to retire (`fold`).
+    #[serde(default)]
+    pub folded: bool,
 }
 
 impl KimiModelInfo {
@@ -99,9 +122,9 @@ impl KimiModelInfo {
     /// - **Thinking.** Every Kimi Code model always thinks, as do the
     ///   platform's K3 series and `kimi-k2.7-code` (whose thinking "cannot be
     ///   disabled"); `kimi-k2.6` thinks on request.
-    /// - **Effort.** `low`/`high`/`max`, defaulting to `max` on
-    ///   `kimi-for-coding` and the platform's K3 series and to `high` on the
-    ///   Kimi Code `k` ids; the K2.7 models take none.
+    /// - **Effort.** `low`/`high`/`max`, defaulting to `high` on Kimi Code and
+    ///   to `max` on the platform's K3 series, where the Flash models take
+    ///   `medium` and `xhigh` too; the K2.7 models take none.
     /// - **Dynamic tools.** `kimi-for-coding`, the `k` ids and the platform's
     ///   K3 series; on the platform's K2 models a message carrying tools
     ///   fails with `tokenization failed`.
@@ -110,9 +133,11 @@ impl KimiModelInfo {
         use super::kimi::KimiChatProvider as Kimi;
         let lower = model.to_lowercase();
         let platform_k3 = is_platform_k3_series(&lower);
-        let efforts = if lower == "kimi-for-coding" || platform_k3 {
+        let efforts = if is_platform_flash(&lower) {
+            Some(EffortLadder::full("max"))
+        } else if platform_k3 {
             Some(EffortLadder::standard("max"))
-        } else if is_k_series(&lower) {
+        } else if lower == "kimi-for-coding" || is_k_series(&lower) {
             Some(EffortLadder::standard("high"))
         } else {
             None
@@ -135,6 +160,7 @@ impl KimiModelInfo {
             video_in: Kimi::supports_video_for(model),
             dynamic_tools: lower == "kimi-for-coding" || is_k_series(&lower) || platform_k3,
             efforts,
+            folded: super::kimi::retirement(&lower).is_some(),
         }
     }
 
@@ -144,6 +170,10 @@ impl KimiModelInfo {
     fn from_entry(entry: &Value) -> Option<Self> {
         let id = entry.get("id")?.as_str().filter(|id| !id.is_empty())?;
         let builtin = Self::builtin(id);
+        let folded = entry
+            .get("fold")
+            .and_then(Value::as_bool)
+            .unwrap_or(builtin.folded);
         let display_name = entry
             .get("display_name")
             .and_then(Value::as_str)
@@ -163,6 +193,7 @@ impl KimiModelInfo {
             video_in: capabilities.video_in,
             dynamic_tools: capabilities.dynamic_tools,
             efforts: capabilities.efforts,
+            folded,
         })
     }
 }
@@ -316,14 +347,21 @@ pub(crate) fn is_platform_k3_series(model: &str) -> bool {
     rest[..digits].parse::<u32>().is_ok_and(|major| major >= 3)
 }
 
+/// Whether `model` is a Flash model on the platform (`kimi-k3.2-flash`),
+/// which has effort levels the rest of the K3 series does not.
+pub(crate) fn is_platform_flash(model: &str) -> bool {
+    is_platform_k3_series(model) && model.to_lowercase().ends_with("-flash")
+}
+
 /// The name the Kimi Code catalogue gives `model` (lowercased). Its ids do
 /// not all say which model they are: `kimi-for-coding` is K2.8 Preview, and
 /// its highspeed variant is K2.7. The platform's ids name their model, and its
 /// catalogue carries no names.
 fn kimi_coding_display_name(model: &str) -> Option<&'static str> {
     Some(match model {
-        "kimi-for-coding" => "K2.8 Preview",
-        "kimi-for-coding-highspeed" => "K2.7 Code Highspeed",
+        "k3.2-flash" => "K3.2 Flash",
+        "kimi-for-coding" => "K2.8 Preview (Retiring Jan 12, 2027)",
+        "kimi-for-coding-highspeed" => "K2.7 Code Highspeed (Retiring Jan 12, 2027)",
         "k3" => "K3",
         "k3-256k" => "K3-256k",
         "k3.1-pro" => "K3.1 Pro",
@@ -354,13 +392,14 @@ mod tests {
     /// The live Kimi Code catalogue (identical on both hosts): each entry in
     /// both schemas, flat and unified.
     const LIVE: &str = r#"{"object":"list","data":[
-        {"id":"kimi-for-coding","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K2.8 Preview","type":"model","context_length":1048576,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"max"},"modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"max"}},"tools":{"dynamic_load":true},"limit":{"context":1048576}},
-        {"id":"kimi-for-coding-highspeed","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K2.7 Code Highspeed","type":"model","context_length":262144,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":false,"supports_thinking_type":"only","modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only"},"tools":{"dynamic_load":false},"limit":{"context":262144}},
-        {"id":"k3","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K3","type":"model","context_length":1048576,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"high"},"modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"high"}},"tools":{"dynamic_load":true},"limit":{"context":1048576}},
-        {"id":"k3-256k","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K3-256k","type":"model","context_length":262144,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":false,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"high"},"modalities":{"input":["text","image"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"high"}},"tools":{"dynamic_load":true},"limit":{"context":262144}},
-        {"id":"k3.1-pro","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K3.1 Pro","type":"model","context_length":1048576,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"high"},"modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"high"}},"tools":{"dynamic_load":true},"limit":{"context":1048576}},
-        {"id":"k3.1-pro-highspeed","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K3.1 Pro Highspeed 2x Usage Cost","type":"model","context_length":1048576,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"high"},"modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"high"}},"tools":{"dynamic_load":true},"limit":{"context":1048576}}
-    ],"first_id":"kimi-for-coding","last_id":"k3.1-pro-highspeed","has_more":false}"#;
+        {"id":"kimi-for-coding","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K2.8 Preview (Retiring Jan 12, 2027)","type":"model","context_length":1048576,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"high"},"fold":true,"modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"high"}},"tools":{"dynamic_load":true},"limit":{"context":1048576}},
+        {"id":"kimi-for-coding-highspeed","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K2.7 Code Highspeed (Retiring Jan 12, 2027)","type":"model","context_length":262144,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":false,"supports_thinking_type":"only","fold":true,"modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only"},"tools":{"dynamic_load":false},"limit":{"context":262144}},
+        {"id":"k3","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K3","type":"model","context_length":1048576,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"high"},"fold":false,"modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"high"}},"tools":{"dynamic_load":true},"limit":{"context":1048576}},
+        {"id":"k3-256k","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K3-256k","type":"model","context_length":262144,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":false,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"high"},"fold":false,"modalities":{"input":["text","image"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"high"}},"tools":{"dynamic_load":true},"limit":{"context":262144}},
+        {"id":"k3.1-pro","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K3.1 Pro","type":"model","context_length":1048576,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"high"},"fold":false,"modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"high"}},"tools":{"dynamic_load":true},"limit":{"context":1048576}},
+        {"id":"k3.1-pro-highspeed","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K3.1 Pro Highspeed 2x Usage Cost","type":"model","context_length":1048576,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"high"},"fold":false,"modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"high"}},"tools":{"dynamic_load":true},"limit":{"context":1048576}},
+        {"id":"k3.2-flash","created":1761264000,"created_at":"2025-10-24T00:00:00Z","object":"model","display_name":"K3.2 Flash","type":"model","context_length":1048576,"supports_reasoning":true,"supports_image_in":true,"supports_video_in":true,"supports_dynamic_tools":true,"supports_thinking_type":"only","think_efforts":{"support":true,"valid_efforts":["low","high","max"],"default_effort":"high"},"fold":false,"modalities":{"input":["text","image","video"],"output":["text"]},"reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"high"}},"tools":{"dynamic_load":true},"limit":{"context":1048576}}
+    ],"first_id":"kimi-for-coding","last_id":"k3.2-flash","has_more":false}"#;
 
     #[test]
     fn the_live_catalogue_parses() {
@@ -373,15 +412,19 @@ mod tests {
                 "k3",
                 "k3-256k",
                 "k3.1-pro",
-                "k3.1-pro-highspeed"
+                "k3.1-pro-highspeed",
+                "k3.2-flash"
             ]
         );
         let coding = &models[0];
-        assert_eq!(coding.display_name.as_deref(), Some("K2.8 Preview"));
+        assert_eq!(
+            coding.display_name.as_deref(),
+            Some("K2.8 Preview (Retiring Jan 12, 2027)")
+        );
         assert_eq!(coding.context_length, 1_048_576);
         assert_eq!(coding.thinking, ThinkingSupport::Only);
         assert!(coding.image_in && coding.video_in && coding.dynamic_tools);
-        assert_eq!(coding.efforts, Some(EffortLadder::standard("max")));
+        assert_eq!(coding.efforts, Some(EffortLadder::standard("high")));
         assert_eq!(models[1].efforts, None);
         assert!(!models[3].video_in);
         let k31 = &models[4];
@@ -390,6 +433,15 @@ mod tests {
         assert_eq!(k31.thinking, ThinkingSupport::Only);
         assert!(k31.image_in && k31.video_in && k31.dynamic_tools);
         assert_eq!(k31.efforts, Some(EffortLadder::standard("high")));
+        assert_eq!(
+            models.iter().map(|m| m.folded).collect::<Vec<_>>(),
+            [true, true, false, false, false, false, false],
+            "Kimi folds away the models about to retire"
+        );
+        let flash = &models[6];
+        assert_eq!(flash.display_name.as_deref(), Some("K3.2 Flash"));
+        assert_eq!(flash.context_length, 1_048_576);
+        assert!(flash.image_in && flash.video_in && flash.dynamic_tools);
     }
 
     /// The unified schema alone reads as both do, so the flat fields may go;
@@ -468,14 +520,7 @@ mod tests {
     #[test]
     fn the_builtin_table_matches_the_live_catalogue() {
         for live in parse_catalog(LIVE).unwrap() {
-            let builtin = KimiModelInfo::builtin(&live.id);
-            assert_eq!(builtin.display_name, live.display_name, "{}", live.id);
-            assert_eq!(builtin.context_length, live.context_length, "{}", live.id);
-            assert_eq!(builtin.thinking, live.thinking, "{}", live.id);
-            assert_eq!(builtin.image_in, live.image_in, "{}", live.id);
-            assert_eq!(builtin.video_in, live.video_in, "{}", live.id);
-            assert_eq!(builtin.dynamic_tools, live.dynamic_tools, "{}", live.id);
-            assert_eq!(builtin.efforts, live.efforts, "{}", live.id);
+            assert_eq!(KimiModelInfo::builtin(&live.id), live);
         }
     }
 
@@ -543,20 +588,29 @@ mod tests {
         assert_eq!(models[4].thinking, ThinkingSupport::Only, "says nothing");
         assert_eq!(models[4].efforts, Some(EffortLadder::standard("max")));
         assert!(models[4].image_in && models[4].video_in && models[4].dynamic_tools);
-        assert_eq!(models[5].display_name.as_deref(), Some("K2.8 Preview"));
+        assert_eq!(
+            models[5].display_name.as_deref(),
+            Some("K2.8 Preview (Retiring Jan 12, 2027)")
+        );
     }
 
     /// The platform's models, per its parameter reference: the K3 series
-    /// always thinks, defaults to `max` and takes dynamic tools;
-    /// `kimi-k2.7-code` always thinks and takes no effort; `kimi-k2.6`
-    /// thinks on request. All take images and video.
+    /// always thinks, defaults to `max` and takes dynamic tools, and its Flash
+    /// model has five effort levels; `kimi-k2.7-code` always thinks and takes
+    /// no effort; `kimi-k2.6` thinks on request. All take images and video.
     #[test]
     fn the_platform_models_are_built_in() {
-        for id in ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"] {
+        let three = EffortLadder::standard("max");
+        for (id, efforts) in [
+            ("kimi-k3.2-flash", EffortLadder::full("max")),
+            ("kimi-k3.1-pro", three.clone()),
+            ("kimi-k3.1-pro-highspeed", three.clone()),
+            ("kimi-k3", three),
+        ] {
             let model = KimiModelInfo::builtin(id);
             assert_eq!(model.context_length, 1_048_576, "{id}");
             assert_eq!(model.thinking, ThinkingSupport::Only, "{id}");
-            assert_eq!(model.efforts, Some(EffortLadder::standard("max")), "{id}");
+            assert_eq!(model.efforts, Some(efforts), "{id}");
             assert!(
                 model.dynamic_tools && model.image_in && model.video_in,
                 "{id}"
@@ -595,6 +649,16 @@ mod tests {
             default: None,
         };
         assert_eq!(only_max.nearest("low"), Some("max"));
+
+        // The in-between levels are kept where the model has them, and rounded
+        // up where it does not.
+        let standard = EffortLadder::standard("high");
+        assert_eq!(standard.nearest("medium"), Some("high"));
+        assert_eq!(standard.nearest("xhigh"), Some("max"));
+        assert_eq!(ladder.nearest("xhigh"), Some("high"));
+        for level in EffortLadder::ORDER {
+            assert_eq!(EffortLadder::full("max").nearest(level), Some(level));
+        }
     }
 
     #[tokio::test]
@@ -619,7 +683,7 @@ mod tests {
             .refresh(&base, "sk-test", Default::default())
             .await
             .unwrap();
-        assert_eq!(models.len(), 6);
+        assert_eq!(models.len(), 7);
         let cached = cache.load(&base).expect("saved");
         assert!(cached.is_fresh());
         assert_eq!(cached.find("K3").unwrap().context_length, 1_048_576);

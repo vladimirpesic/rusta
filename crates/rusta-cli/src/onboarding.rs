@@ -25,12 +25,9 @@ use crate::provider_defaults;
 const CHOICES: &[(&str, &str)] = &[
     (
         "kimi",
-        "Kimi   (Moonshot)  — kimi-for-coding / K2.8 Preview, 1M context",
+        "Kimi   (Moonshot)  — K3.2 Flash, 1M context, vision",
     ),
-    (
-        "glm",
-        "GLM    (z.ai)      — glm-5.4 on the Coding Plan, glm-5.3 per token, 1M context",
-    ),
+    ("glm", "GLM    (z.ai)      — glm-5.4, 1M context, vision"),
     (
         "deepseek",
         "DeepSeek           — deepseek-flash, 1M context, hybrid thinking, vision",
@@ -483,7 +480,7 @@ fn edit_config(
 
     // A pinned `model` names a model of whatever provider/plan was configured
     // last time. Re-pointing to another one leaves it naming a model the new
-    // endpoint does not serve — `kimi-for-coding` sent to Z.AI. A pin made under
+    // endpoint does not serve — `k3.1-pro` sent to Z.AI. A pin made under
     // the *same* pairing is a deliberate choice, so it survives.
     let repointed = doc.get("provider").and_then(|v| v.as_str()) != Some(provider)
         || doc.get("billing").and_then(|v| v.as_str()) != Some(&toml_value(billing)?);
@@ -779,11 +776,10 @@ command = "/opt/my-server"
     }
 
     /// A `model` pinned for one provider names nothing the next one serves, so
-    /// re-pointing must clear it rather than send `kimi-for-coding` to Z.AI.
+    /// re-pointing must clear it rather than send `k3.1-pro` to Z.AI.
     #[test]
     fn repointing_drops_a_model_pinned_for_the_old_plan() {
-        let existing =
-            "provider = \"kimi\"\nbilling = \"subscription\"\nmodel = \"kimi-for-coding\"\n";
+        let existing = "provider = \"kimi\"\nbilling = \"subscription\"\nmodel = \"k3.1-pro\"\n";
 
         let moved = edit_config(
             existing,
@@ -810,7 +806,7 @@ command = "/opt/my-server"
         .unwrap();
         assert!(!stayed.dropped_model);
         let parsed: Config = toml::from_str(&stayed.text).unwrap();
-        assert_eq!(parsed.model.as_deref(), Some("kimi-for-coding"));
+        assert_eq!(parsed.model.as_deref(), Some("k3.1-pro"));
     }
 
     /// The endpoint in the config must be the one the key was just verified

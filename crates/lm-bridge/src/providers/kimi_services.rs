@@ -12,30 +12,12 @@ use serde_json::json;
 use crate::errors::LlmError;
 
 use super::kimi_switch_rules::ModelSwitchRules;
+use super::web_tools::{FETCH_TIMEOUT, SEARCH_TIMEOUT, SearchHit};
 
-/// A search may take this long.
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
-/// A fetch renders the page, so it gets longer.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// A title is not worth a long wait.
 const TITLE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Nor is a client config.
 const CLIENT_CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// One search result.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SearchHit {
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub snippet: String,
-    #[serde(default)]
-    pub date: Option<String>,
-    #[serde(default)]
-    pub site_name: Option<String>,
-}
 
 #[derive(Deserialize)]
 struct SearchResponse {
@@ -181,36 +163,12 @@ impl KimiServices {
     }
 }
 
-/// Search results as the model reads them: title, site, date, URL and
-/// snippet each, then how to cite them.
-#[must_use]
-pub fn format_hits(query: &str, hits: &[SearchHit]) -> String {
-    if hits.is_empty() {
-        return format!("No results for {query:?}.");
-    }
-    let mut out = String::new();
-    for hit in hits {
-        out.push_str(&format!("Title: {}\n", hit.title));
-        if let Some(site) = hit.site_name.as_deref().filter(|s| !s.is_empty()) {
-            out.push_str(&format!("Site: {site}\n"));
-        }
-        if let Some(date) = hit.date.as_deref().filter(|d| !d.is_empty()) {
-            out.push_str(&format!("Date: {date}\n"));
-        }
-        out.push_str(&format!("URL: {}\nSnippet: {}\n\n", hit.url, hit.snippet));
-    }
-    out.push_str(
-        "When you rely on a result in your answer, cite it inline as a markdown link, e.g. \
-         [title](url).",
-    );
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use super::super::web_tools::format_hits;
     use super::*;
 
     #[tokio::test]
@@ -376,10 +334,5 @@ mod tests {
         assert!(services("/other").model_switch_rules().await.is_none());
         assert!(services("/failing").model_switch_rules().await.is_none());
         assert!(services("/missing").model_switch_rules().await.is_none());
-    }
-
-    #[test]
-    fn no_results_says_so() {
-        assert_eq!(format_hits("q", &[]), "No results for \"q\".");
     }
 }

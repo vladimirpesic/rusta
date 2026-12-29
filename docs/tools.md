@@ -186,6 +186,11 @@ them:
 - **Kimi Coding Plan:** its `/search` for `web_search`, and its
   `/fetch` for `web_reader`, which returns the page as Markdown. If that fetch
   fails, Rusta fetches the page itself, as `fetch` does.
+- **Kimi, pay-per-token:** the platform's Web Search Pro
+  (`/tools/search_pro`) and URL Fetch (`/tools/fetch`), on `api.moonshot.ai` or
+  `api.moonshot.cn`, billed per call that finds something. A result shows the
+  passages of the page that answer the query, best first and cut at 1,600
+  characters. A failed fetch falls back as on the Coding Plan.
 - **GLM, pay-per-token:** Z.AI's `/web_search`, with its platform's engine
   (`search-prime`, or `search_pro` on `open.bigmodel.cn`), and its `/reader`.
   They are paid per use, and a Coding Plan does not cover them: on a Coding Plan
@@ -233,8 +238,8 @@ takes:
   which sees the image as the model would, `full_resolution` included.
   `question` asks it something specific ("transcribe every label") instead of a
   general description.
-- **Video** goes to models that take it: on the Kimi Code endpoints it is
-  uploaded through Kimi's Files API, on GLM-5.4 and GLM-5.3-Flash it is sent
+- **Video** goes to models that take it: on Kimi's endpoints it is uploaded
+  through Kimi's Files API, which takes 500 seconds of video per request, on GLM-5.4 and GLM-5.3-Flash it is sent
   inline, and a generic endpoint needs `inline_video = true`
   (`RUSTA_INLINE_VIDEO=1`). Otherwise the result says why the video cannot be
   shown. No provider takes audio.

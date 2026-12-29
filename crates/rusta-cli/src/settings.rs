@@ -84,7 +84,7 @@ pub(crate) fn apply_config(cli: &mut Cli, config: &config::Config) {
     // `model`, `base_url`, and `api_key` in the config describe the config's
     // *provider*. When this invocation names a different one — `rusta
     // --provider glm` on a Kimi-configured machine — none of the three apply to
-    // it, and inheriting them would send `kimi-for-coding` and a Kimi key to
+    // it, and inheriting them would send `k3.1-pro` and a Kimi key to
     // Z.AI. Merge them only when the two providers agree.
     //
     // Naming *no* provider is not a disagreement: the config's provider is then

@@ -11,38 +11,49 @@ use crate::{
 };
 
 use super::{
-    kimi_catalog::{KimiModelInfo, ThinkingSupport, is_k_series, is_platform_k3_series},
+    kimi_catalog::{
+        KimiModelInfo, ThinkingSupport, is_k_series, is_platform_flash, is_platform_k3_series,
+    },
     kimi_files::{self, KimiFiles, Purpose},
     kimi_schema::normalize_kimi_tool_schema,
     openai_compat::{HttpTimeouts, OpenAiCompatProvider},
 };
 
-/// The models the Kimi Code endpoints serve, in their catalogue's order (its
-/// first is its default), as `GET /models` lists them.
+/// The models the Kimi Code endpoints serve, as `GET /models` lists them: the
+/// current ones, then those about to retire.
 const KIMI_CODING_MODELS: &[&str] = &[
-    "kimi-for-coding",
-    "kimi-for-coding-highspeed",
-    "k3",
-    "k3-256k",
+    "k3.2-flash",
     "k3.1-pro",
     "k3.1-pro-highspeed",
+    "k3",
+    "k3-256k",
+    "kimi-for-coding",
+    "kimi-for-coding-highspeed",
 ];
 
 /// The models the pay-per-token platform serves, newest first, as its model
 /// list orders them.
 const PLATFORM_MODELS: &[&str] = &[
+    "kimi-k3.2-flash",
     "kimi-k3.1-pro",
     "kimi-k3.1-pro-highspeed",
     "kimi-k3",
-    "kimi-k2.7-code",
-    "kimi-k2.7-code-highspeed",
-    "kimi-k2.6",
 ];
 
-/// Hosts of the Kimi Code endpoints, where media goes through the Files API.
-/// The pay-per-token platform (`api.moonshot.ai`) is not one: uploads there
-/// are unverified, so its media stays inline.
+/// Hosts of the Kimi Code endpoints.
 const KIMI_CODING_HOSTS: &[&str] = &["api.kimi.com", "api.kimi.ai"];
+
+/// Hosts of the pay-per-token platform.
+const PLATFORM_HOSTS: &[&str] = &["api.moonshot.ai", "api.moonshot.cn"];
+
+/// The seconds of video Kimi takes in one request, all videos of the
+/// conversation together (the platform's vision guide).
+const MAX_VIDEO_SECONDS: u32 = 500;
+
+/// The effort a platform Flash model runs at when none is configured. Its own
+/// default is `max`, where Kimi finds it overthinks: its guide asks for `low`
+/// to `high` in everyday work. `high` is what Kimi Code runs it at.
+const PLATFORM_FLASH_EFFORT: &str = "high";
 
 /// The only `thinking.keep` value Rusta emits: retain every prior reasoning
 /// block. Moonshot forwards the field verbatim, so this is a string, not a bool.
@@ -54,14 +65,43 @@ const THINKING_KEEP_ALL: &str = "all";
 pub enum EffortChoice {
     /// Turn thinking off.
     Off,
-    /// One of `low`, `high`, `max`.
+    /// One of `low`, `medium`, `high`, `xhigh`, `max`.
     Level(&'static str),
+}
+
+/// When Kimi retires a model, and what takes its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retirement {
+    /// The day, as it follows "Kimi retires the model".
+    pub when: &'static str,
+    /// The model to use instead, at the same endpoint.
+    pub replacement: &'static str,
+}
+
+/// Whether Kimi has announced the end of `model`: the `kimi-for-coding` ids of
+/// Kimi Code, and the K2 models of the platform.
+#[must_use]
+pub fn retirement(model: &str) -> Option<Retirement> {
+    let lower = model.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "kimi-for-coding" | "kimi-for-coding-highspeed"
+    ) {
+        return Some(Retirement {
+            when: "on January 12, 2027",
+            replacement: "k3.2-flash",
+        });
+    }
+    lower.starts_with("kimi-k2").then_some(Retirement {
+        when: "by the end of December 2026",
+        replacement: "kimi-k3.2-flash",
+    })
 }
 
 /// Native Moonshot (Kimi) provider.
 pub struct KimiChatProvider {
     inner: OpenAiCompatProvider,
-    /// Kimi's Files API, on the Kimi Code endpoints: images and video are
+    /// Kimi's Files API, on Kimi's own endpoints: images and video are
     /// uploaded once and sent by reference.
     files: Option<KimiFiles>,
     /// What the configured model can do: the live catalogue's entry when one
@@ -88,7 +128,8 @@ impl KimiChatProvider {
             // Moonshot rejects properties its request schema does not
             // declare, and `reasoning_details` is not one of them.
             .with_reasoning_details_echo(false);
-        let uploads = is_kimi_coding_endpoint(inner.base_url());
+        let uploads =
+            is_kimi_coding_endpoint(inner.base_url()) || is_platform_endpoint(inner.base_url());
         Ok(Self {
             inner,
             files: None,
@@ -178,7 +219,7 @@ impl KimiChatProvider {
     }
 
     /// Send images and video through Kimi's Files API (`true`), or inline.
-    /// On by default on the Kimi Code endpoints; needs an API key.
+    /// On by default on Kimi's own endpoints; needs an API key.
     #[must_use]
     pub fn with_file_uploads(mut self, enabled: bool) -> Self {
         self.files = match (enabled, self.inner.api_key()) {
@@ -229,6 +270,7 @@ impl KimiChatProvider {
                     hint: "the current Kimi model does not take image or video input",
                 },
                 max_image_edge_px: None,
+                max_video_seconds: None,
             };
         }
         let video = if !info.video_in {
@@ -239,20 +281,21 @@ impl KimiChatProvider {
             VideoSupport::Upload
         } else {
             VideoSupport::Unsupported {
-                hint: "Kimi takes video through its Files API, which Rusta uses on the Kimi \
-                       Code endpoints only",
+                hint: "Kimi takes video through its Files API, which Rusta uses on Kimi's own \
+                       endpoints only",
             }
         };
         MediaPolicy {
             image_mimes: KIMI_IMAGE_MIMES,
             video,
             max_image_edge_px: None,
+            max_video_seconds: Some(MAX_VIDEO_SECONDS),
         }
     }
 
     /// `history` with its inline images and video uploaded and referenced by
     /// id, and the ids that came from earlier uploads (a stale one gets the
-    /// request a 404). An image whose upload fails stays inline; a video that
+    /// request a 404). Video past [`MAX_VIDEO_SECONDS`] is left out. An image whose upload fails stays inline; a video that
     /// fails is replaced with a note. An authentication failure is returned:
     /// the chat request would only hit it again.
     async fn upload_media(
@@ -262,6 +305,7 @@ impl KimiChatProvider {
     ) -> Result<(Vec<Message>, Vec<String>), LlmError> {
         let policy = Self::media_policy_for(&self.info, true);
         let mut messages = history.to_vec();
+        media::apply_video_duration_limit(&mut messages, MAX_VIDEO_SECONDS);
         let mut remembered = Vec::new();
         for message in &mut messages {
             for part in &mut message.content {
@@ -341,16 +385,18 @@ impl KimiChatProvider {
             [
                 // The platform: every K3-series model has 1M, every K2 model
                 // 262k.
-                ("kimi-k3.1-pro", 1_048_576u64),
+                ("kimi-k3.2-flash", 1_048_576u64),
+                ("kimi-k3.1-pro", 1_048_576),
                 ("kimi-k3.1-pro-highspeed", 1_048_576),
                 ("kimi-k3", 1_048_576),
                 ("kimi-k2.7-code", 262_144),
                 ("kimi-k2.7-code-highspeed", 262_144),
                 ("kimi-k2.6", 262_144),
-                // The Kimi Code catalogue, as `GET /models` reports it:
-                // `kimi-for-coding` is K2.8 Preview at 1M, the highspeed alias
-                // is K2.7 at 262k, K3 comes in a 1M and a 262k variant, and
-                // both K3.1 Pro models have 1M.
+                // The Kimi Code catalogue, as `GET /models` reports it: K3.2
+                // Flash and both K3.1 Pro models have 1M, K3 comes in a 1M and
+                // a 262k variant, `kimi-for-coding` is K2.8 Preview at 1M, and
+                // its highspeed alias is K2.7 at 262k.
+                ("k3.2-flash", 1_048_576),
                 ("kimi-for-coding", 1_048_576),
                 ("kimi-for-coding-highspeed", 262_144),
                 ("k3", 1_048_576),
@@ -365,14 +411,19 @@ impl KimiChatProvider {
     }
 
     /// Map a requested reasoning effort onto Kimi's vocabulary, per the
-    /// models page's "Effort Level Mapping": `ultra`/`max`/`xhigh` → `max`,
-    /// `high`/`medium` → `high`, `low`/`minimum`/`minimal`/`light` → `low`,
-    /// `off`/`none`/`disabled` → thinking off. Anything else is `None`, and
-    /// the field is left out so the model's own default applies.
+    /// models page's "Effort Level Mapping": `ultra` is `max`,
+    /// `minimum`/`minimal`/`light` are `low`, and `off`/`none`/`disabled` turn
+    /// thinking off. Which of the five levels a model takes is its ladder's to
+    /// say ([`EffortLadder::nearest`]). Anything else is `None`, and the field
+    /// is left out so the model's own default applies.
+    ///
+    /// [`EffortLadder::nearest`]: super::kimi_catalog::EffortLadder::nearest
     pub fn map_reasoning_effort(effort: &str) -> Option<EffortChoice> {
         match effort.trim().to_lowercase().as_str() {
-            "ultra" | "max" | "xhigh" => Some(EffortChoice::Level("max")),
-            "high" | "medium" => Some(EffortChoice::Level("high")),
+            "ultra" | "max" => Some(EffortChoice::Level("max")),
+            "xhigh" => Some(EffortChoice::Level("xhigh")),
+            "high" => Some(EffortChoice::Level("high")),
+            "medium" => Some(EffortChoice::Level("medium")),
             "low" | "minimum" | "minimal" | "light" => Some(EffortChoice::Level("low")),
             "off" | "none" | "disabled" => Some(EffortChoice::Off),
             _ => None,
@@ -459,12 +510,9 @@ impl KimiChatProvider {
     /// Thinking goes on without being asked for.
     ///
     /// The platform's request schemas carry the field from `kimi-k2.6` on.
-    /// The Kimi Code ids carry no version to compare, and `kimi-for-coding`
-    /// is the default model on that plan: leaving it out would quietly ship
-    /// Preserved Thinking off for most users. So they were probed instead of
-    /// guessed — the Coding endpoint answers 200 to `thinking.keep: "all"`
-    /// for both `kimi-for-coding` aliases and for `k3.1-pro`, and returns
-    /// `reasoning_content` — and the `k` series always reasons and keeps it.
+    /// The Kimi Code endpoint answers 200 to `thinking.keep: "all"` for both
+    /// `kimi-for-coding` aliases and for the `k` series, whose default model
+    /// would otherwise quietly run without Preserved Thinking.
     ///
     /// Any other id gets the field only when asked: Moonshot rejects a
     /// property a model's schema does not declare.
@@ -519,7 +567,7 @@ impl KimiChatProvider {
         let requested = match effort {
             _ if forced_on => Some("low"),
             Some(EffortChoice::Level(level)) => Some(level),
-            _ => None,
+            _ => is_platform_flash(&info.id).then_some(PLATFORM_FLASH_EFFORT),
         };
         let level = requested.and_then(|level| {
             info.efforts
@@ -626,8 +674,10 @@ impl ChatProvider for KimiChatProvider {
                 &builtin
             }
         };
-        models
-            .iter()
+        let (behind, current): (Vec<_>, Vec<_>) = models.iter().partition(|model| model.folded);
+        current
+            .into_iter()
+            .chain(behind)
             .map(|model| crate::provider::ModelInfo {
                 id: model.id.clone(),
                 display_name: model.display_name.clone(),
@@ -828,6 +878,15 @@ fn is_kimi_coding_endpoint(base_url: &str) -> bool {
     })
 }
 
+/// Whether `base_url` is Kimi's pay-per-token platform.
+#[must_use]
+pub fn is_platform_endpoint(base_url: &str) -> bool {
+    url::Url::parse(base_url).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| PLATFORM_HOSTS.contains(&host))
+    })
+}
+
 /// Floor for the backoff before retrying a Kimi `402`.
 const MEMBERSHIP_RETRY_FLOOR: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -905,9 +964,9 @@ mod tests {
         for (input, expected) in [
             ("ultra", EffortChoice::Level("max")),
             ("max", EffortChoice::Level("max")),
-            ("xhigh", EffortChoice::Level("max")),
+            ("xhigh", EffortChoice::Level("xhigh")),
             ("high", EffortChoice::Level("high")),
-            ("medium", EffortChoice::Level("high")),
+            ("medium", EffortChoice::Level("medium")),
             ("low", EffortChoice::Level("low")),
             ("minimum", EffortChoice::Level("low")),
             ("minimal", EffortChoice::Level("low")),
@@ -960,12 +1019,9 @@ mod tests {
             ("Kimi-K2.7-Code", true),
             ("kimi-k2.8", true),
             ("kimi-k3.0", true),
-            // Probed against the live Coding Plan endpoint, not inferred: both
-            // aliases answer 200 to `keep: "all"`. They are the default model
-            // on that plan, so leaving them out would disable Preserved
-            // Thinking for most users.
             ("kimi-for-coding", true),
             ("kimi-for-coding-highspeed", true),
+            ("k3.2-flash", true),
             ("k3", true),
             ("k3.1-pro", true),
             ("kimi-next", false),
@@ -979,11 +1035,10 @@ mod tests {
         }
     }
 
-    /// Both Kimi defaults preserve thinking without being asked:
-    /// `kimi-for-coding`, the Coding Plan's, is sent `thinking.keep`, and
-    /// `kimi-k3.1-pro`, the platform's, always keeps its reasoning and is
-    /// sent no `thinking` at all. A miss means the default silently runs
-    /// without Preserved Thinking.
+    /// Both Kimi defaults preserve thinking without being asked: `k3.2-flash`,
+    /// the Coding Plan's, is sent `thinking.keep`, and `kimi-k3.2-flash`, the
+    /// platform's, always keeps its reasoning and is sent no `thinking` at
+    /// all. A miss means the default silently runs without Preserved Thinking.
     #[test]
     fn both_kimi_defaults_preserve_thinking() {
         let thinking_on = GenerateOptions {
@@ -991,10 +1046,10 @@ mod tests {
             thinking_keep: None,
             ..Default::default()
         };
-        assert!(KimiChatProvider::takes_thinking_keep("kimi-for-coding"));
-        let extra = extra(thinking_on.clone(), "kimi-for-coding");
+        assert!(KimiChatProvider::takes_thinking_keep("k3.2-flash"));
+        let extra = extra(thinking_on.clone(), "k3.2-flash");
         assert_eq!(extra["thinking"]["keep"], THINKING_KEEP_ALL);
-        let platform = KimiModelInfo::builtin("kimi-k3.1-pro");
+        let platform = KimiModelInfo::builtin("kimi-k3.2-flash");
         assert_eq!(platform.thinking, ThinkingSupport::Only);
         assert!(
             KimiChatProvider::build_extra_body(&thinking_on, &platform)
@@ -1123,23 +1178,22 @@ mod tests {
         assert_eq!(
             ids(true),
             [
-                "kimi-for-coding",
-                "kimi-for-coding-highspeed",
+                "k3.2-flash",
+                "k3.1-pro",
+                "k3.1-pro-highspeed",
                 "k3",
                 "k3-256k",
-                "k3.1-pro",
-                "k3.1-pro-highspeed"
+                "kimi-for-coding",
+                "kimi-for-coding-highspeed"
             ]
         );
         assert_eq!(
             ids(false),
             [
+                "kimi-k3.2-flash",
                 "kimi-k3.1-pro",
                 "kimi-k3.1-pro-highspeed",
-                "kimi-k3",
-                "kimi-k2.7-code",
-                "kimi-k2.7-code-highspeed",
-                "kimi-k2.6"
+                "kimi-k3"
             ]
         );
         for id in ids(true).iter().chain(&ids(false)) {
@@ -1250,6 +1304,40 @@ mod tests {
             262_144,
             "a variant suffix inherits from its own lineage"
         );
+    }
+
+    /// The Flash models of both endpoints have the 1M window without the live
+    /// catalogue, and a later minor of theirs inherits it.
+    #[test]
+    fn the_flash_models_have_a_one_million_window() {
+        for model in ["k3.2-flash", "kimi-k3.2-flash", "k3.3-flash"] {
+            assert_eq!(
+                KimiChatProvider::context_window_for(model),
+                1_048_576,
+                "{model}"
+            );
+        }
+    }
+
+    /// Kimi's announced retirements name the replacement at the same endpoint,
+    /// and a model it keeps has none.
+    #[test]
+    fn retiring_models_name_their_replacement() {
+        for (model, replacement) in [
+            ("kimi-for-coding", "k3.2-flash"),
+            ("Kimi-For-Coding-Highspeed", "k3.2-flash"),
+            ("kimi-k2.7-code", "kimi-k3.2-flash"),
+            ("kimi-k2.6", "kimi-k3.2-flash"),
+        ] {
+            assert_eq!(
+                retirement(model).map(|r| r.replacement),
+                Some(replacement),
+                "{model}"
+            );
+        }
+        for kept in KIMI_CODING_MODELS[..5].iter().chain(PLATFORM_MODELS) {
+            assert_eq!(retirement(kept), None, "{kept}");
+        }
     }
 
     /// The size-suffix heuristics and the default still apply to ids that name
@@ -1404,15 +1492,20 @@ mod tests {
     #[test]
     fn thinking_off_runs_the_lightest_thinking_where_it_cannot_be_turned_off() {
         for options in off_requests() {
-            for model in ["k3.1-pro", "k3.1-pro-highspeed"] {
+            for model in ["k3.1-pro", "k3.1-pro-highspeed", "k3.2-flash"] {
                 assert_eq!(
                     extra(options.clone(), model)["thinking"],
                     json!({"type": "enabled", "effort": "low", "keep": "all"}),
                     "{model}"
                 );
             }
-            let platform = extra(options.clone(), "kimi-k3.1-pro");
-            assert_eq!(platform, json!({"reasoning_effort": "low"}));
+            for model in ["kimi-k3.1-pro", "kimi-k3.2-flash"] {
+                assert_eq!(
+                    extra(options.clone(), model),
+                    json!({"reasoning_effort": "low"}),
+                    "{model}"
+                );
+            }
             assert_eq!(
                 extra(options.clone(), "kimi-k2.7-code")["thinking"],
                 json!({"type": "enabled", "keep": "all"}),
@@ -1428,7 +1521,8 @@ mod tests {
         for (model, expected) in [
             ("k3.1-pro", true),
             ("K3.1-Pro-Highspeed", true),
-            ("k3.2", true),
+            ("k3.2-flash", true),
+            ("kimi-k3.2-flash", true),
             ("k4", true),
             ("kimi-k3.1-pro", true),
             ("kimi-k3", true),
@@ -1485,6 +1579,49 @@ mod tests {
         assert_eq!(body, json!({}));
     }
 
+    /// The platform's Flash model takes all five levels as they are asked for,
+    /// where Kimi Code's takes three. Without one it runs at `high`: its own
+    /// default, `max`, is where Kimi says it overthinks.
+    #[test]
+    fn the_platform_flash_model_takes_every_effort_level() {
+        let effort = |effort: Option<&str>, model| {
+            extra(
+                GenerateOptions {
+                    reasoning_effort: effort.map(str::to_string),
+                    ..Default::default()
+                },
+                model,
+            )
+        };
+        for (input, platform, coding) in [
+            ("minimal", "low", "low"),
+            ("low", "low", "low"),
+            ("medium", "medium", "high"),
+            ("high", "high", "high"),
+            ("xhigh", "xhigh", "max"),
+            ("max", "max", "max"),
+            ("ultra", "max", "max"),
+        ] {
+            assert_eq!(
+                effort(Some(input), "kimi-k3.2-flash"),
+                json!({"reasoning_effort": platform}),
+                "{input}"
+            );
+            assert_eq!(
+                effort(Some(input), "k3.2-flash")["thinking"]["effort"],
+                json!(coding),
+                "{input}"
+            );
+        }
+        for unset in [None, Some("turbo")] {
+            assert_eq!(
+                effort(unset, "kimi-k3.2-flash"),
+                json!({"reasoning_effort": "high"})
+            );
+            assert_eq!(effort(unset, "k3.2-flash"), json!({}));
+        }
+    }
+
     /// The platform's K3 series bills cache writes by lifetime and is told
     /// the one asked for; Kimi Code and the K2 models, which do not, are
     /// told nothing. Unset, the field is left out and the platform writes for
@@ -1496,7 +1633,12 @@ mod tests {
             prompt_cache_ttl: Some(PromptCacheTtl::OneHour),
             ..Default::default()
         };
-        for model in ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"] {
+        for model in [
+            "kimi-k3.2-flash",
+            "kimi-k3.1-pro",
+            "kimi-k3.1-pro-highspeed",
+            "kimi-k3",
+        ] {
             assert_eq!(
                 extra(hour.clone(), model)["prompt_cache_options"],
                 json!({"mode": "implicit", "ttl": "1h"}),
@@ -1616,6 +1758,7 @@ mod tests {
                 valid: vec!["low".into(), "high".into()],
                 default: Some("high".into()),
             }),
+            folded: false,
         }];
         let provider = KimiChatProvider::new(
             "kimi-for-coding",
@@ -2117,7 +2260,7 @@ mod tests {
             assert!(err.to_string().contains("Invalid Authentication"), "{err}");
         }
 
-        /// Uploads are on for the Kimi Code endpoints only.
+        /// Uploads are on for Kimi's own endpoints, not for a gateway.
         #[test]
         fn uploads_follow_the_endpoint() {
             assert!(is_kimi_coding_endpoint("https://api.kimi.com/coding/v1"));
@@ -2125,14 +2268,22 @@ mod tests {
             assert!(!is_kimi_coding_endpoint("https://api.moonshot.ai/v1"));
             assert!(!is_kimi_coding_endpoint("http://127.0.0.1:9/coding/v1"));
             let timeouts = HttpTimeouts::idle(Duration::from_secs(5));
-            let platform = KimiChatProvider::new(
-                "kimi-k2.7-code",
-                Some("k".to_string()),
-                "https://api.moonshot.ai/v1",
-                timeouts,
-            )
-            .unwrap();
-            assert!(!platform.media_policy().takes_video());
+            for (base_url, video) in [
+                ("https://api.moonshot.ai/v1", true),
+                ("https://api.moonshot.cn/v1", true),
+                ("https://gateway.example/v1", false),
+            ] {
+                let provider = KimiChatProvider::new(
+                    "kimi-k3.2-flash",
+                    Some("k".to_string()),
+                    base_url,
+                    timeouts,
+                )
+                .unwrap();
+                let policy = provider.media_policy();
+                assert_eq!(policy.takes_video(), video, "{base_url}");
+                assert_eq!(policy.max_video_seconds, Some(500), "{base_url}");
+            }
             let code = KimiChatProvider::new(
                 "k3-256k",
                 Some("k".to_string()),

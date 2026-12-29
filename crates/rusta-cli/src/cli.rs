@@ -151,8 +151,9 @@ pub struct Cli {
     ///
     /// Sent to models that have an effort ladder — GLM-5.2 and newer,
     /// DeepSeek's models, and the Kimi models whose catalogue lists efforts —
-    /// mapped onto that model's own ladder rather than rejected (GLM-5.3, Kimi
-    /// and DeepSeek take `low` / `high` / `max`). On Kimi and DeepSeek, `none`
+    /// mapped onto that model's own ladder rather than rejected (GLM-5.4,
+    /// Kimi and DeepSeek take `low` / `high` / `max`, and `kimi-k3.2-flash`
+    /// every level from `low` to `max`). On Kimi and DeepSeek, `none`
     /// turns thinking off. A model without a ladder is not sent it.
     #[arg(long, env = "RUSTA_REASONING_EFFORT")]
     pub reasoning_effort: Option<String>,
@@ -161,17 +162,15 @@ pub struct Cli {
     ///
     /// Bare `--thinking-keep` enables it; `--thinking-keep=false` disables it.
     /// When absent, `RUSTA_THINKING_KEEP`, then the config file, then the
-    /// model's own default decide. Kimi-K2.6-and-newer default to enabled; GLM
-    /// defers to the endpoint (Z.AI's Coding Plan endpoint preserves by default,
-    /// the standard API endpoint does not). Models whose schema lacks the field
-    /// never receive it.
+    /// model's own default decide: on for the Kimi Code models and for GLM.
+    /// Models whose schema lacks the field never receive it.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub thinking_keep: Option<bool>,
 
     /// How long Kimi's platform keeps a written prompt-cache entry: `5m` or
     /// `1h`.
     ///
-    /// Its K3 series bills each cache write once — at twice the price for
+    /// The platform bills each cache write once — at twice the price for
     /// `1h` — and every hit renews the entry. Unset, an interactive session
     /// asks for `1h`, since its turns wait on a person, often for longer than
     /// five minutes, and a headless run takes the platform's `5m`, its steps

@@ -27,23 +27,18 @@ endpoint, and with it the default model and, for GLM, the web tools: set
 
 | `--provider` | `--billing` | Default model | Context | Base URL |
 | --- | --- | --- | --- | --- |
-| `kimi` | `subscription` *(default)* | `kimi-for-coding` | 1,048,576 | `https://api.kimi.com/coding/v1` (or [`api.kimi.ai`](#coding-plan-hosts)) |
-| `kimi` | `api` | `kimi-k3.1-pro` | 1,048,576 | `https://api.moonshot.ai/v1` |
+| `kimi` | `subscription` *(default)* | `k3.2-flash` | 1,048,576 | `https://api.kimi.com/coding/v1` (or [`api.kimi.ai`](#coding-plan-hosts)) |
+| `kimi` | `api` | `kimi-k3.2-flash` | 1,048,576 | `https://api.moonshot.ai/v1` |
 | `glm` (alias `zai`) | `subscription` *(default)* | `glm-5.4` | 1,048,576 | `https://api.z.ai/api/coding/paas/v4` |
-| `glm` (alias `zai`) | `api` | `glm-5.3` | 1,048,576 | `https://api.z.ai/api/paas/v4` |
+| `glm` (alias `zai`) | `api` | `glm-5.4` | 1,048,576 | `https://api.z.ai/api/paas/v4` |
 | `deepseek` | — | `deepseek-flash` | 1,048,576 | `https://api.deepseek.com` |
 | `openai` | — | `gpt-4o-mini` | — | `https://api.openai.com/v1` |
 
 - **Kimi** names its models differently at each door, and neither door knows the
-  other's ids. `kimi-for-coding` is the Coding Plan's name for Kimi's current
-  coding model, upgraded in place: it serves K2.8 Preview with a 1,048,576-token
-  window on every plan that includes coding. On the pay-per-token platform Rusta
-  defaults to `kimi-k3.1-pro`, Kimi's flagship, which the platform unlocks after
-  a top-up of at least $1.
-- **Z.AI** serves `glm-5.4` on the Coding Plan and refuses it to a
-  pay-per-token key with error `1220`, though every endpoint's model list names
-  it. So the Coding Plan defaults to `glm-5.4`, and a pay-per-token key to
-  `glm-5.3`, which every endpoint serves.
+  other's ids. The default is K3.2 Flash at both: `k3.2-flash` on the Coding
+  Plan, with a 1,048,576-token window on every plan that includes coding, and
+  `kimi-k3.2-flash` on the pay-per-token platform.
+- **Z.AI** serves `glm-5.4`, the default, on both plans.
 - **DeepSeek** has no subscription product, so `--billing` does not apply; a
   `billing` value in the config is accepted and ignored for `--provider deepseek`.
 - **`--region china`** selects the mainland deployments: `api.moonshot.cn` for
@@ -77,32 +72,35 @@ places:
 
 ### Models
 
-The Coding Plan serves six model ids:
+The Coding Plan serves these model ids:
 
 | Model id | Model | Context | Input | Effort (default) | Plans |
 | --- | --- | --- | --- | --- | --- |
-| `kimi-for-coding` *(default)* | K2.8 Preview | 1,048,576 | image, video | `low`/`high`/`max` (`max`) | Plus and above (legacy: Andante and above) |
-| `kimi-for-coding-highspeed` | K2.7 Code Highspeed: ~6× speed, ~3× quota | 262,144 | image, video | none; always thinks | Pro and above (legacy: Allegretto and above) |
-| `k3` | K3 | 1,048,576 from Pro, 262,144 on Plus | image, video | `low`/`high`/`max` (`high`) | Plus and above (legacy: Moderato and above) |
-| `k3-256k` | K3 (about half `k3`'s quota) | 262,144 | image | `low`/`high`/`max` (`high`) | Plus and above (legacy: Moderato and above) |
+| `k3.2-flash` *(default)* | K3.2 Flash | 1,048,576 | image, video | `low`/`high`/`max` (`high`) | Plus and above (legacy: Andante and above) |
 | `k3.1-pro` | K3.1 Pro | 1,048,576 from Pro, 262,144 on Plus | image, video | `low`/`high`/`max` (`high`) | Plus and above (legacy: Moderato and above) |
 | `k3.1-pro-highspeed` | K3.1 Pro Highspeed: ~2–3× speed, ~2× quota | 1,048,576 | image, video | `low`/`high`/`max` (`high`) | Pro and above (legacy: Allegretto and above) |
+| `k3` | K3 | 1,048,576 from Pro, 262,144 on Plus | image, video | `low`/`high`/`max` (`high`) | Plus and above (legacy: Moderato and above) |
+| `k3-256k` | K3 (about half `k3`'s quota) | 262,144 | image | `low`/`high`/`max` (`high`) | Plus and above (legacy: Moderato and above) |
+| `kimi-for-coding` | K2.8 Preview, until January 12, 2027 | 1,048,576 | image, video | `low`/`high`/`max` (`max`) | Plus and above (legacy: Andante and above) |
+| `kimi-for-coding-highspeed` | K2.7 Code Highspeed, until January 12, 2027 | 262,144 | image, video | none; always thinks | Pro and above (legacy: Allegretto and above) |
 
-The pay-per-token platform (`--billing api`) names its models by version:
+The pay-per-token platform (`--billing api`) names its models by version. All
+four have a 1,048,576-token window, always think, take images and video, and load
+tools mid-conversation:
 
-| Model id | Context | Thinking | Effort (default) | Dynamic tools |
-| --- | --- | --- | --- | --- |
-| `kimi-k3.1-pro` | 1,048,576 | always | `low`/`high`/`max` (`max`) | yes |
-| `kimi-k3.1-pro-highspeed` | 1,048,576 | always | `low`/`high`/`max` (`max`) | yes |
-| `kimi-k3` | 1,048,576 | always | `low`/`high`/`max` (`max`) | yes |
-| `kimi-k2.7-code` | 262,144 | always | none | no |
-| `kimi-k2.7-code-highspeed` | 262,144 | always | none | no |
-| `kimi-k2.6` | 262,144 | on request | none | no |
+| Model id | Effort (default) |
+| --- | --- |
+| `kimi-k3.2-flash` *(default)* | `low`/`medium`/`high`/`xhigh`/`max` (`high`; the platform's own is `max`) |
+| `kimi-k3.1-pro` | `low`/`high`/`max` (`max`) |
+| `kimi-k3.1-pro-highspeed` | `low`/`high`/`max` (`max`) |
+| `kimi-k3` | `low`/`high`/`max` (`max`) |
 
-All of them take images. Video goes through Kimi's Files API, which Rusta uses
-on the Kimi Code endpoints only, so on the platform video is not sent.
-Moonshot's retired models (`moonshot-v1-*`, `kimi-k2.5` and the dash-versioned
-`kimi-k2-*` ids) answer 404 and are not listed.
+**Retiring models.** Kimi ends `kimi-for-coding` and `kimi-for-coding-highspeed`
+on January 12, 2027, and the platform's K2 models (`kimi-k2.7-code`,
+`kimi-k2.7-code-highspeed`, `kimi-k2.6`) by the end of December 2026. A session
+that runs one, or has one in its sub-agent pool, says so at its start with the
+model to use instead, and so do `/model` and `rusta doctor`. `/model` lists them
+last.
 
 Rusta does not depend on these tables staying current:
 
@@ -112,9 +110,8 @@ Rusta does not depend on these tables staying current:
   schema (`limit.context`, `reasoning`, `modalities.input`,
   `tools.dynamic_load`), or from the older flat fields when an endpoint serves
   only those. The platform's list carries four flat fields (window, image and
-  video input, whether the model reasons); what it leaves out — that the K3
-  series always thinks, its effort levels, its dynamic tools — comes from the
-  table above.
+  video input, whether the model reasons); what it leaves out — the effort
+  levels, for one — comes from the table above.
 - **Cache.** The list is cached per endpoint (scheme, host, port and path) for
   a day in `~/.cache/rusta/`. Startup refreshes it in the background. `rusta
   init` and `rusta doctor` refresh it on the spot and print it, and `/provider
@@ -122,11 +119,12 @@ Rusta does not depend on these tables staying current:
 - **Fallback.** The tables above are built in, for a machine that has never
   reached the endpoint.
 - **`/model`** with no argument lists the provider's models with Kimi's name for
-  each (`kimi-for-coding — K2.8 Preview`) and marks the one in use.
+  each (`k3.2-flash — K3.2 Flash`) and marks the one in use.
 
-Rusta **defaults to `kimi-for-coding`**: every plan that includes coding runs it
-with a 1M window, while `k3` and `k3.1-pro` get 1M only from Pro (Plus runs them
-at 262,144) and are not on the legacy Andante plan. To run K3.1 Pro, select it:
+Rusta **defaults to K3.2 Flash**: every plan that includes coding runs it with a
+1M window, while `k3` and `k3.1-pro` get 1M only from Pro (Plus runs them at
+262,144) and are not on the legacy Andante plan. K3.1 Pro is Kimi's flagship. To
+run it, select it:
 
 ```bash
 rusta --model k3.1-pro -p "…"    # one invocation
@@ -135,66 +133,66 @@ export KIMI_MODEL_NAME=k3.1-pro  # or pin it for the shell
 
 or pin it in the config with `model = "k3.1-pro"`. Start a new session for it:
 Kimi advises against switching to K3.1 inside a session begun on another model,
-which lowers output quality and cache hits (see
-[confirmed model switches](#confirmed-model-switches)). `k3.1-pro-highspeed` is
-the same model 2–3× faster, at about twice the quota. Check the spelling of an
-id: Kimi may serve a mistyped one with K2.8 Preview, without thinking, rather
-than refuse it.
+which lowers output quality and cache hits (see [confirmed model
+switches](#confirmed-model-switches)). `k3.1-pro-highspeed` is the same model
+2–3× faster, at about twice the quota. Kimi takes the exact ids of its list
+only.
 
 ### Reasoning effort
 
 `--reasoning-effort` (or `reasoning_effort` in the config) is sent only to models
 that list effort levels. On the Kimi Code endpoints it goes inside the thinking
-object as `thinking.effort`, where Kimi validates it; the platform's K3 series
-takes it as a top-level `reasoning_effort` and no `thinking` object, which is a
-K2.x parameter there.
+object as `thinking.effort`, where Kimi validates it; the platform's models take
+it as a top-level `reasoning_effort` and no `thinking` object.
 
-| You pass | Kimi receives |
-| --- | --- |
-| `ultra`, `max`, `xhigh` | `max` |
-| `high`, `medium` | `high` |
-| `low`, `minimum`, `minimal`, `light` | `low` |
-| `off`, `none`, `disabled` | thinking off, or the lowest effort where it cannot be turned off (below) |
-| unset or unrecognized | nothing, so the model default applies (`max` on K2.8 Preview and the platform's K3 series, `high` on the Kimi Code `k` ids) |
+| You pass | `kimi-k3.2-flash` | Every other model with levels |
+| --- | --- | --- |
+| `ultra`, `max` | `max` | `max` |
+| `xhigh` | `xhigh` | `max` |
+| `high` | `high` | `high` |
+| `medium` | `medium` | `high` |
+| `low`, `minimum`, `minimal`, `light` | `low` | `low` |
+| `off`, `none`, `disabled` | `low` | thinking off, or `low` where it cannot be turned off (below) |
+| unset or unrecognized | `high` | nothing, so the model's default applies |
 
+- **`kimi-k3.2-flash` without an effort** runs at `high`. The platform's own
+  default for it is `max`, where Kimi says it overthinks; it recommends `low` to
+  `high` for everyday work.
 - **Unrecognized values.** Kimi rejects an unknown effort with HTTP 400, so
   Rusta drops a value it does not recognize instead of sending it.
 - **Missing levels.** A model without the mapped level gets the nearest level it
   has.
 - **Thinking off** (`--reasoning-effort none`, or `thinking = false` where a
   request asks for it, such as the session title):
-  - `kimi-for-coding`, `kimi-for-coding-highspeed`, `k3`, `k3-256k` and
-    `kimi-k2.6` get `thinking: {"type": "disabled"}`. Kimi Code serves the
-    first four with K2.8 Preview, without thinking.
-  - K3.1 Pro (`k3.1-pro`, `k3.1-pro-highspeed`) answers `disabled` with HTTP
-    400, the platform's K3 series has no off switch, and `kimi-k2.7-code`'s
-    thinking cannot be disabled. These run at their lowest effort instead
-    (`low`; thinking without an effort on `kimi-k2.7-code`), as Kimi advises
-    for K3.1 Pro, rather than at the configured one.
+  - `k3`, `k3-256k`, `kimi-for-coding` and `kimi-for-coding-highspeed` get
+    `thinking: {"type": "disabled"}`. Kimi Code serves them with K2.8 Preview,
+    without thinking.
+  - K3.2 Flash and K3.1 Pro answer `disabled` with HTTP 400, and the platform's
+    models have no off switch. These run at their lowest effort instead (`low`),
+    as Kimi advises for K3.1 Pro, rather than at the configured one.
 - **Changing effort mid-session** invalidates Kimi's context cache, so pick one
   effort per session.
 
 ### Prompt cache
 
 Kimi caches a repeated request prefix by itself, and every request carries a
-cache key. The platform bills each cache write for the K3 series once, with a
-lifetime: five minutes by default, or an hour at twice the write price; every hit
-renews the entry, and a hit costs a tenth of an uncached token. An interactive
+cache key. The platform bills each cache write once, with a lifetime: five
+minutes by default, or an hour at twice the write price; every hit renews the
+entry, and a hit costs a tenth of an uncached token or less. An interactive
 session's turns wait on you, often for longer than five minutes, so Rusta asks
 for `1h` there (`prompt_cache_options: {"mode": "implicit", "ttl": "1h"}`); a
 headless run's steps follow each other within seconds, so it takes the default.
 Set `--prompt-cache-ttl` (`RUSTA_PROMPT_CACHE_TTL`, `prompt_cache_ttl`) to `5m`
 or `1h` to choose. An entry keeps the lifetime it was first written with. Kimi
-Code and the platform's K2 models bill no cache writes and are sent nothing. The
+Code bills no cache writes and is sent nothing. The
 writes a request made are reported as `input_cache_creation` in `--stream-json`
 usage events, beside the reads (`input_cache_read`).
 
 ### Sampling
 
-Every model Kimi serves fixes its temperature (1.0; 0.6 for `kimi-k2.6` without
-thinking) and top-p (0.95), and answers any other value with HTTP 400. So the
-Kimi provider sends neither: a configured `temperature` or `top_p` is dropped,
-with a warning once per run.
+Every model Kimi serves fixes its temperature (1.0) and top-p (0.95), and
+answers any other value with HTTP 400. So the Kimi provider sends neither: a
+configured `temperature` or `top_p` is dropped, with a warning once per run.
 
 ### Confirmed model switches
 
@@ -212,13 +210,23 @@ K3.1 Pro Highspeed, which costs about twice K3.1 Pro's quota.
 
 A run that cannot read the rules confirms nothing.
 
-### Kimi Code services
+### Images and video
 
-On the Coding Plan, Rusta also uses the plan's own services with the same key:
-`/search` and `/fetch` back the `web_search` and `web_reader` tools (see
-[Tools](tools.md#web-tools)), `/tools` writes session titles, and
-`/files` takes images and video by reference: a file is uploaded once, referenced
-as `ms://<id>` afterwards, and uploaded again if Kimi no longer has it.
+On Kimi's own endpoints, both the Coding Plan's and the platform's, images and
+video go through the Files API: a file is uploaded once, referenced as
+`ms://<id>` afterwards, and uploaded again if Kimi no longer has it. Kimi takes
+500 seconds of video in one request, the videos earlier in the conversation
+included. When they come to more, the oldest are replaced with a note, and
+`read_media` refuses a single video longer than that, with an `ffmpeg` command
+that cuts it.
+
+### Kimi's web tools and services
+
+`web_search` and `web_reader` use Kimi's own services with the session's key: the
+Coding Plan's `/search` and `/fetch`, which the plan covers, or the platform's
+Web Search Pro and URL Fetch, which it bills per call (see
+[Tools](tools.md#web-tools)). On the Coding Plan, `/tools` also writes session
+titles.
 
 A transient `402 Unable to verify membership benefits`, which Kimi's error
 reference lists as retryable, is retried at least five seconds apart.
@@ -227,31 +235,19 @@ reference lists as retryable, is retried at least five seconds apart.
 
 ### GLM-5.4
 
-`glm-5.4` is Rusta's default on the Coding Plan. Z.AI serves it there only: a
-pay-per-token request for it fails with `1220`, which Rusta explains, and
-`rusta doctor` flags a pay-per-token setup that names it.
+`glm-5.4` is Rusta's default, on the Coding Plan and with a pay-per-token key:
+1,048,576-token context, 131,072-token maximum output, and image and video input,
+so a session on it starts no `zai_vision` server. Three of its rules are handled
+on the wire:
 
-- **The rules of GLM-5.3** (below) apply: thinking that cannot be switched off,
-  the `low`/`high`/`max` ladder, and streamed tool arguments.
-- **Window and output.** Z.AI documents neither for GLM-5.4; Rusta gives it
-  GLM-5.3's 1,048,576-token window and 131,072-token output.
-- **Images and video** go to it as to GLM-5.3-Flash (below), so a session on
-  `glm-5.4` starts no `zai_vision` server.
-
-### GLM-5.3
-
-`glm-5.3` is Rusta's default for a pay-per-token key, and every endpoint serves
-it: 1,048,576-token context, 131,072-token maximum output, text-only. Three of
-its rules are handled on the wire:
-
-- **Reasoning cannot be switched off.** `thinking: {type: "disabled"}` is
-  rejected. Rusta never sends it to `glm-5.3` or newer; `thinking = false` and
+- **Reasoning cannot be switched off.** Rusta never sends
+  `thinking: {type: "disabled"}` to `glm-5.3` or newer; `thinking = false` and
   `--reasoning-effort none` are honoured as `reasoning_effort: "low"` — what
   Z.AI's migration guide prescribes — rather than failing the request.
-- **A three-rung effort ladder.** GLM-5.3 serves `low`, `high` and `max`
-  (default `max`). Rusta accepts the full seven-rung vocabulary and folds it onto
-  those three; nothing is dropped, because a dropped `reasoning_effort` falls
-  back to `max`, the most expensive setting.
+- **A three-rung effort ladder.** It serves `low`, `high` and `max` (default
+  `max`). Rusta accepts the full seven-rung vocabulary and folds it onto those
+  three; nothing is dropped, because a dropped `reasoning_effort` falls back to
+  `max`, the most expensive setting.
 - **Streamed tool arguments.** `tool_stream: true` goes on any streaming request
   that carries tools, for the `glm-4.6`, `glm-4.7` and `glm-5` lines Z.AI
   documents it for.
@@ -261,11 +257,17 @@ document. `reasoning_effort` goes to GLM-5.2 and newer only, and only while
 thinking is on. Sampling is clamped to Z.AI's documented ranges (temperature
 `[0.0, 1.0]`, top-p `[0.01, 1.0]`).
 
+### GLM-5.3
+
+`glm-5.3` is the text-only model before it, with the same window, output and
+rules.
+
 ### GLM-5.3-Flash
 
 `glm-5.3-flash` is GLM-5.3 with image and video input. It shares GLM-5.3's
 1,048,576-token window, 131,072-token output, always-on thinking and
-`low`/`high`/`max` effort, so the rules above apply to it too.
+`low`/`high`/`max` effort, so the rules above apply to it too. GLM-5.4 takes
+images and video the same way:
 
 - **Images** go out as `data:` URLs in PNG, JPEG or WebP. GIF and BMP are
   converted first: Z.AI reads only a GIF's first frame and refuses BMP.
@@ -295,9 +297,9 @@ different model:
 `glm-5.3-flashx-legal`, the variant of FlashX for legal work, is not in the plan
 either: Z.AI lists it among the pay-per-token models alone.
 
-Z.AI's devpack overview documents the routing of GLM-5.2, 5.1 and 4.7, and
-Z.AI announced GLM-5.4 for every Coding Plan; the rest of the table comes from
-probing the endpoint, which reports the model that answered in each response. How Rusta handles it:
+Z.AI's devpack overview documents the three models and the routing of GLM-5.2,
+5.1 and 4.7; the rest of the table comes from probing the endpoint, which reports
+the model that answered in each response. How Rusta handles it:
 
 - **Routed ids.** Rusta follows the model that actually answers: the id gets that
   model's window, thinking and effort ladder. On the Coding Plan, `glm-5.1` is a
@@ -308,8 +310,7 @@ probing the endpoint, which reports the model that answered in each response. Ho
   a routed or undocumented id and fails on a refused one. A `1311` error names
   the models to use instead.
 
-The pay-per-token endpoint serves every other id as itself, and refuses
-`glm-5.4`.
+The pay-per-token endpoint serves every id as itself.
 
 Z.AI accepts at most 128 tools per request. The tool table is trimmed to fit,
 and `select_tools` loads nothing past the cap and says why.
@@ -448,15 +449,14 @@ differently, and Rusta translates:
 | Wire field | `thinking.keep` | `thinking.clear_thinking` |
 | Enabled | `"all"` | `false` |
 | Disabled | field omitted | `true` |
-| Sent to | `kimi-for-coding*`, the Kimi Code `k` ids, and `kimi-k2.6` and newer | every thinking model |
+| Sent to | the Kimi Code models | every thinking model |
 | Default when unset | on, whenever `thinking` is on | on, whenever the model thinks |
 
-- **Kimi.** The `kimi-for-coding` aliases accept `keep: "all"`, so they
-  preserve reasoning by default, as the `k` ids and `kimi-k2.6` and newer do.
-  The platform's K3 series always preserves its reasoning and takes no
-  `thinking` object, so nothing is sent to it. Any other unversioned Kimi alias
-  is left alone by default, since Moonshot rejects a property its schema does
-  not declare; ask for it explicitly to send it anyway.
+- **Kimi.** The Coding Plan's models accept `keep: "all"`, so they preserve
+  reasoning by default. The platform's models always preserve it and take no
+  `thinking` object, so nothing is sent to them. An id Rusta does not know is
+  left alone by default, since Kimi rejects a property its schema does not
+  declare; ask for it explicitly to send it anyway.
 - **GLM.** Rusta asks for it on every endpoint, as Z.AI recommends for coding
   agents: the model works on from its own reasoning, and the prompt cache serves
   more of each request. Without it, the standard API endpoint would clear the

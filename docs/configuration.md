@@ -157,8 +157,8 @@ thinking = true
 # Preserved Thinking (see docs/providers.md). On by default for Kimi and GLM
 # whenever the model thinks; false turns it off.
 thinking_keep = false
-# How long Kimi's platform keeps a written prompt-cache entry, for its K3 series:
-# "5m" or "1h". Unset: "1h" in an interactive session, "5m" in a headless run.
+# How long Kimi's platform keeps a written prompt-cache entry: "5m" or "1h".
+# Unset: "1h" in an interactive session, "5m" in a headless run.
 # prompt_cache_ttl = "1h"
 # none | minimal | low | medium | high | xhigh | max, mapped onto the model's
 # own effort ladder.
@@ -207,11 +207,11 @@ tool_timeout_ms = 60000
 # default_deferred = true
 
 # A model's prices in US dollars per million tokens, for /usage, by model id.
-# They win over the prices Rusta knows (DeepSeek's, and Z.AI's pay-per-token
-# GLM prices). cached_input is a token read from the prompt cache and
+# They win over the prices Rusta knows (DeepSeek's, and Z.AI's and Kimi's
+# pay-per-token prices). cached_input is a token read from the prompt cache and
 # cache_write one written to it where that is billed apart; both default to
 # input. See docs/usage.md, "Usage and cost".
-[prices."kimi-k3.1-pro"]
+[prices."my-model"]
 input = 1.0
 cached_input = 0.25
 output = 4.0
@@ -345,7 +345,7 @@ config type.
 | `RUSTA_THINKING` | Enable reasoning/thinking mode |
 | `RUSTA_THINKING_KEEP` | Preserved Thinking, under `--thinking-keep` and over the config's `thinking_keep`: `on`/`off`, `true`/`false`, `yes`/`no`, `all`/`none`, `1`/`0`. Unset or unrecognized defers to the model default |
 | `RUSTA_REASONING_EFFORT` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`, mapped onto the model's own ladder: GLM-5.2 and newer (GLM-5.3 and GLM-5.4 fold the seven rungs onto `low`/`high`/`max`), DeepSeek's models, and the Kimi models that list effort levels. On Kimi and DeepSeek `none` turns thinking off, or runs the lowest effort on a model that cannot turn it off. See [Providers](providers.md) |
-| `RUSTA_PROMPT_CACHE_TTL` | `5m` or `1h`: how long Kimi's platform keeps a written prompt-cache entry for its K3 series. Unset, an interactive session asks for `1h` and a headless run takes the platform's `5m` |
+| `RUSTA_PROMPT_CACHE_TTL` | `5m` or `1h`: how long Kimi's platform keeps a written prompt-cache entry. Unset, an interactive session asks for `1h` and a headless run takes the platform's `5m` |
 
 ### Providers
 

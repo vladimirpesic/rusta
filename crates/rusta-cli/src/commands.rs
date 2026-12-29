@@ -777,7 +777,7 @@ async fn switch_model_provider(
 
     // Report what was *built*, not what was asked for. Switching provider
     // re-derives the model — `/provider glm` from a Kimi session lands on
-    // `glm-5.3`, not on the `kimi-for-coding` still sitting in `cli.model` — and
+    // `glm-5.4`, not on the `k3.2-flash` still sitting in `cli.model` — and
     // announcing the stale name would describe a session that does not exist.
     let window = new_provider.context_window();
     let provider_label = new_provider.name().to_string();
@@ -799,14 +799,20 @@ async fn switch_model_provider(
 
     sync_native_tool_clients(ctx, &provider_label).await;
 
-    Ok(format!(
+    let mut reply = format!(
         "Switched to provider={provider_label} model={model_label} (context window {window} tokens)."
-    ))
+    );
+    let pool = crate::subagent_pool::SubagentConfig::default();
+    for notice in
+        crate::provider_defaults::retirement_notices(&provider_label, Some(&model_label), &pool)
+    {
+        reply.push_str(&format!("\n{notice}."));
+    }
+    Ok(reply)
 }
 
 /// Attach or detach the provider's own clients when it changes at runtime:
-/// its web search and page reader (Z.AI's, the Kimi Coding Plan's, or
-/// DeepSeek's), and what describes images for a model that cannot see them.
+/// its web search and page reader (Z.AI's, Kimi's, or DeepSeek's), and what describes images for a model that cannot see them.
 async fn sync_native_tool_clients(ctx: &mut CommandContext, provider: &str) {
     let web = crate::native_web::clients(&ctx.cli, provider);
     let vision = crate::vision_fallback::for_provider(
@@ -1256,7 +1262,10 @@ mod tests {
             .lines()
             .find(|line| line.contains(" kimi-for-coding "))
             .expect("kimi-for-coding is listed");
-        assert!(default.ends_with("— K2.8 Preview"), "{default}");
+        assert!(
+            default.ends_with("— K2.8 Preview (Retiring Jan 12, 2027)"),
+            "{default}"
+        );
         assert!(
             !listing.contains("not in the list"),
             "the model in use is on the list: {listing}"
@@ -1595,7 +1604,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            reply.starts_with("Switch model? kimi-for-coding (K2.8 Preview) → k3.1-pro (K3.1 Pro)"),
+            reply.starts_with(
+                "Switch model? kimi-for-coding (K2.8 Preview (Retiring Jan 12, 2027)) → \
+                 k3.1-pro (K3.1 Pro)"
+            ),
             "{reply}"
         );
         assert!(

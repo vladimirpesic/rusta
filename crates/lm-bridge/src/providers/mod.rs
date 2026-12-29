@@ -7,6 +7,7 @@ pub mod glm;
 pub mod kimi;
 pub mod kimi_catalog;
 pub mod kimi_files;
+pub mod kimi_platform_tools;
 pub mod kimi_schema;
 pub mod kimi_services;
 pub mod kimi_switch_rules;
@@ -14,6 +15,7 @@ pub mod openai_common;
 pub mod openai_compat;
 pub mod reasoning_key;
 pub mod tool_call_id;
+pub mod web_tools;
 
 pub use deepseek::DeepseekChatProvider;
 pub use glm::GlmChatProvider;

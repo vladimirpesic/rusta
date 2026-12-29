@@ -12,7 +12,7 @@ use crate::kimi::{Probe, describe_models, probe};
 
 use crate::provider_defaults::{
     DEFAULT_PROVIDER, ModelSource, VALID_PROVIDERS, resolve_model, resolve_provider,
-    resolve_provider_with,
+    resolve_provider_with, retirement_notices,
 };
 use crate::trust::{Outcome, Report};
 use crate::{cli::Cli, config::Config};
@@ -48,6 +48,7 @@ pub async fn run(cli: &Cli, config: &Config, trust: Option<&Report>) {
         check_model(cli),
     ];
     checks.extend(check_kimi(cli).await);
+    checks.extend(check_retirement(cli, config));
     checks.extend(check_glm_plan(cli, config));
     checks.extend(check_deepseek(cli).await);
     checks.extend(check_vision_mcp(config));
@@ -494,14 +495,28 @@ fn describe_deepseek_models(models: &[DeepseekModelInfo]) -> Vec<String> {
         .collect()
 }
 
-/// Whether the GLM models this configuration runs are open to its key.
+/// The models this configuration runs that their vendor has announced the end
+/// of, each with its replacement; `None` when there are none.
+fn check_retirement(cli: &Cli, config: &Config) -> Option<Check> {
+    let provider = resolve_provider(cli.provider.as_deref());
+    let billing = cli.billing.unwrap_or_default();
+    let model = resolve_model(&provider, cli.model.as_deref(), billing);
+    let notices = retirement_notices(&provider, model.model(), &config.subagent);
+    (!notices.is_empty()).then(|| Check {
+        name: "retirement",
+        status: Status::Warn,
+        message: notices.join("; "),
+    })
+}
+
+/// Whether the GLM models this configuration runs are the Coding Plan's;
+/// `None` off the plan.
 ///
 /// The Coding Plan serves GLM-5.4, GLM-5.3 and GLM-5.3-Flash under their own
 /// names. Other ids are answered by one of those, served without being
 /// documented, or refused (`1311`, or `1113` when Z.AI bills them per
 /// token), so a pinned model can quietly be a different model, or fail every
-/// request. A pay-per-token key is refused the models Z.AI serves on the
-/// Coding Plan only (`1220`).
+/// request.
 fn check_glm_plan(cli: &Cli, config: &Config) -> Option<Check> {
     let provider = resolve_provider(cli.provider.as_deref());
     if !matches!(provider.as_str(), "glm" | "zai") {
@@ -512,33 +527,12 @@ fn check_glm_plan(cli: &Cli, config: &Config) -> Option<Check> {
     let base_url = crate::provider_setup::resolve_base_url(cli, &provider, billing, region);
     let coding_plan = GlmChatProvider::endpoint_is_coding_plan(&base_url)
         .unwrap_or(billing == crate::endpoints::Billing::Subscription);
-    let models = crate::vision_mcp::session_models(cli, &provider, &config.subagent);
-    if coding_plan {
-        Some(glm_plan_check(&models))
-    } else {
-        glm_pay_per_token_check(&models)
-    }
-}
-
-/// Name the `models` Z.AI refuses to a pay-per-token key; `None` when there
-/// are none.
-fn glm_pay_per_token_check(models: &[String]) -> Option<Check> {
-    let refused: Vec<&str> = models
-        .iter()
-        .map(String::as_str)
-        .filter(|model| GlmChatProvider::is_coding_plan_only(model))
-        .collect();
-    if refused.is_empty() {
-        return None;
-    }
-    Some(Check {
-        name: "glm plan",
-        status: Status::Error,
-        message: format!(
-            "Z.AI serves {} on the GLM Coding Plan and refuses it to a pay-per-token key \
-             (1220): use glm-5.3, or a Coding Plan key with --billing subscription",
-            refused.join(", ")
-        ),
+    coding_plan.then(|| {
+        glm_plan_check(&crate::vision_mcp::session_models(
+            cli,
+            &provider,
+            &config.subagent,
+        ))
     })
 }
 
@@ -1387,26 +1381,6 @@ mod tests {
             .build()
             .unwrap()
             .block_on(check_deepseek(cli))
-    }
-
-    /// A pay-per-token key runs the GLM models Z.AI opens to it; one it
-    /// serves on the Coding Plan only is an error that says what to use.
-    #[test]
-    fn a_pay_per_token_key_is_told_of_coding_plan_only_models() {
-        let models = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert!(glm_pay_per_token_check(&models(&["glm-5.3", "glm-5.3-flash"])).is_none());
-
-        let check = glm_pay_per_token_check(&models(&["glm-5.4", "glm-5.3-flash"]))
-            .expect("glm-5.4 is refused per token");
-        assert_eq!(check.status, Status::Error);
-        assert!(
-            check.message.starts_with(
-                "Z.AI serves glm-5.4 on the GLM Coding Plan and refuses it to a pay-per-token key"
-            ),
-            "{}",
-            check.message
-        );
-        assert!(check.message.contains("use glm-5.3"), "{}", check.message);
     }
 
     /// Models the Coding Plan does not document are named, with what happens

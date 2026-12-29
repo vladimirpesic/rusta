@@ -15,6 +15,7 @@
 use async_trait::async_trait;
 use base64::Engine;
 use lm_bridge::media::{MediaPolicy, REQUEST_MEDIA_BUDGET_LOW_BYTES, VideoSupport, normalize_mime};
+use lm_bridge::video_duration::video_seconds;
 use lm_bridge::{
     message::{ContentPart, ImageUrl, UrlRef},
     tool::Tool,
@@ -381,7 +382,7 @@ async fn prepare_off_thread(
 pub enum VideoRefusal {
     /// The current model does not take video; the message explains.
     Unsupported(String),
-    /// Too large to send inline; the message says how to shrink it.
+    /// Too large or too long to send; the message says how to shorten it.
     TooLarge(String),
 }
 
@@ -425,6 +426,16 @@ pub fn video_parts(
             )));
         }
         VideoSupport::Inline | VideoSupport::Upload => {}
+    }
+    if let (Some(limit), Some(seconds)) = (policy.max_video_seconds, video_seconds(bytes))
+        && seconds > f64::from(limit)
+    {
+        return Err(VideoRefusal::TooLarge(format!(
+            "{} lasts {seconds:.0} seconds, and the current provider takes at most {limit} seconds \
+             of video in a request. Cut the part you need, e.g. `ffmpeg -ss 0 -i \"{0}\" -t \
+             {limit} part.mp4`, then read the result.",
+            path.display()
+        )));
     }
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(vec![
@@ -620,6 +631,7 @@ mod tests {
             image_mimes: &[],
             video: VideoSupport::Inline,
             max_image_edge_px: None,
+            max_video_seconds: None,
         };
         assert!(tool.is_available(&ctx_with(video_only, temp.path())));
         let mut fallback = text_only;
@@ -723,6 +735,7 @@ mod tests {
             image_mimes: lm_bridge::media::GLM_IMAGE_MIMES,
             video: VideoSupport::Inline,
             max_image_edge_px: None,
+            max_video_seconds: None,
         };
         let result = ReadMediaTool::new()
             .execute(
@@ -805,6 +818,7 @@ mod tests {
             image_mimes: lm_bridge::media::KIMI_IMAGE_MIMES,
             video: VideoSupport::Upload,
             max_image_edge_px: None,
+            max_video_seconds: None,
         };
         let sent = ReadMediaTool::new()
             .execute(
@@ -859,6 +873,7 @@ mod tests {
             image_mimes: lm_bridge::media::GLM_IMAGE_MIMES,
             video: VideoSupport::Inline,
             max_image_edge_px: None,
+            max_video_seconds: None,
         };
         let sent = ReadMediaTool::new()
             .execute(
@@ -886,6 +901,43 @@ mod tests {
             .await;
         assert!(refused.is_error);
         assert!(refused.text_content().contains("ffmpeg"));
+    }
+
+    /// A video longer than the provider takes in a request is refused, with
+    /// the command that cuts it; one within the limit goes.
+    #[test]
+    fn a_video_past_the_duration_limit_is_refused() {
+        // An MP4's movie header alone: a thousand units a second, then the
+        // length in them.
+        let lasting = |seconds: u32| {
+            let mut header = [0u8; 20];
+            header[12..16].copy_from_slice(&1_000u32.to_be_bytes());
+            header[16..].copy_from_slice(&(seconds * 1_000).to_be_bytes());
+            let mvhd = [&28u32.to_be_bytes()[..], b"mvhd", &header].concat();
+            [&36u32.to_be_bytes()[..], b"moov", &mvhd].concat()
+        };
+        let policy = MediaPolicy {
+            image_mimes: lm_bridge::media::KIMI_IMAGE_MIMES,
+            video: VideoSupport::Upload,
+            max_image_edge_px: None,
+            max_video_seconds: Some(500),
+        };
+        let parts = |seconds| {
+            video_parts(
+                &lasting(seconds),
+                "video/mp4",
+                std::path::Path::new("clip.mp4"),
+                &ctx_with(policy, std::path::Path::new(".")),
+            )
+        };
+        assert!(parts(500).is_ok());
+        let Err(VideoRefusal::TooLarge(message)) = parts(501) else {
+            panic!("501 seconds are past the limit");
+        };
+        assert!(
+            message.contains("lasts 501 seconds") && message.contains("-t 500 part.mp4"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

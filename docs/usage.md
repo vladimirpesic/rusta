@@ -37,7 +37,7 @@ Keys can also come from the environment alone:
 
 ```bash
 export KIMI_API_KEY=sk-...       # Kimi Coding Plan (the default provider)
-rusta --billing api -p "…"       # Kimi pay-per-token: kimi-k3.1-pro
+rusta --billing api -p "…"       # Kimi pay-per-token: kimi-k3.2-flash
 
 export ZAI_API_KEY=...           # GLM / Z.AI
 rusta --provider glm -p "…"
@@ -289,13 +289,14 @@ cost:
 - **Prices Rusta knows** are the ones published for pay-per-token APIs, on the
   endpoint they are published for: DeepSeek's (`deepseek-flash`,
   `deepseek-v4-pro`), at its peak rate on weekdays from 01:00 to 04:00 and from
-  06:00 to 10:00 UTC and at half of it otherwise, and Z.AI's for the GLM models
-  on `https://api.z.ai/api/paas/v4`. DeepSeek charges the off-peak rate on
-  Chinese public holidays too, which Rusta does not know.
+  06:00 to 10:00 UTC and at half of it otherwise, Z.AI's for the GLM models on
+  `https://api.z.ai/api/paas/v4`, and Kimi's for its models on
+  `https://api.moonshot.ai/v1`, with the cache writes at the price of the
+  lifetime the session asks for. DeepSeek charges the off-peak rate on Chinese
+  public holidays too, which Rusta does not know.
 - **A Coding Plan** is billed by subscription: its requests have no price per
   token, and `/usage` says the cost is not known.
-- **Other models,** such as Kimi's pay-per-token K3 series, are priced by
-  `[prices]` in the config (see [Configuration](configuration.md)), which also
+- **Other models and endpoints** are priced by `[prices]` in the config (see [Configuration](configuration.md)), which also
   wins over a price Rusta knows. A request with no known price is counted apart.
 
 **When the cache stops working.** A conversation's requests repeat its

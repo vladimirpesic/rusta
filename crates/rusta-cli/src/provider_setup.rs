@@ -69,7 +69,7 @@ pub(crate) fn build_provider_for(
 
     // `cli.model` names a model of `cli.provider` — like the key and the endpoint,
     // it is scoped to the provider it was written for. `/provider glm` in a Kimi
-    // session must not carry `kimi-for-coding` across; Z.AI does not serve it.
+    // session must not carry `k3.2-flash` across; Z.AI does not serve it.
     let explicit_model = model.or_else(|| {
         cli.model
             .clone()

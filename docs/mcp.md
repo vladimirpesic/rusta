@@ -74,8 +74,8 @@ cache's prefix and every request, small.
   `deferred = false`, which always wins. A global `false` keeps even large
   servers inline.
 - **Where loaded tools go.** Kimi models whose model list marks
-  `supports_dynamic_tools` — such as `kimi-for-coding`, the `k` ids and the
-  platform's K3 series — take tools mid-conversation: a tool loaded with
+  `supports_dynamic_tools` — K3.2 Flash, K3.1 Pro and K3, on the Coding Plan and
+  on the platform — take tools mid-conversation: a tool loaded with
   `select_tools` arrives on a system message, and the request's tool list stays
   unchanged. Other models get loaded tools in the tool list itself.
 - **Announcements.** Changes to the set of loadable tools are announced in

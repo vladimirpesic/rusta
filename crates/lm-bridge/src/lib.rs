@@ -9,6 +9,7 @@ pub mod private_fs;
 pub mod provider;
 pub mod tool;
 pub mod usage;
+pub mod video_duration;
 pub mod zai_tools;
 
 pub mod providers;

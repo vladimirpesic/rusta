@@ -1,7 +1,8 @@
 //! The provider's own web search and page reader, where it has them: Z.AI's
 //! `/web_search` and `/reader`, the Kimi Coding Plan's `/search` and
-//! `/fetch`, or DeepSeek's Search and Fetch APIs. They back the built-in
-//! `web_search` (and `$web_search`) and `web_reader` tools.
+//! `/fetch`, the Kimi platform's Web Search Pro and URL Fetch, or DeepSeek's
+//! Search and Fetch APIs. They back the built-in `web_search` (and
+//! `$web_search`) and `web_reader` tools.
 
 use std::sync::Arc;
 
@@ -9,7 +10,10 @@ use agent_core::web_reader_client::WebReaderClient;
 use agent_core::web_search_client::WebSearchClient;
 use async_trait::async_trait;
 use lm_bridge::providers::deepseek_tools::DeepseekTools;
-use lm_bridge::providers::kimi_services::{KimiServices, format_hits};
+use lm_bridge::providers::kimi::is_platform_endpoint;
+use lm_bridge::providers::kimi_platform_tools::KimiPlatformTools;
+use lm_bridge::providers::kimi_services::KimiServices;
+use lm_bridge::providers::web_tools::format_hits;
 use lm_bridge::zai_tools::{BIGMODEL_SEARCH_ENGINE, ZAI_SEARCH_ENGINE};
 
 use crate::cli::Cli;
@@ -28,16 +32,20 @@ pub struct NativeWeb {
 /// The native web clients for `provider` under these settings.
 ///
 /// A configured `search_url` stays the search backend for Kimi: it is an
-/// explicit choice over the plan's own search. A GLM Coding Plan brings none:
-/// Z.AI's `/web_search` and `/reader` are paid per use and answer a Coding
-/// Plan key "Insufficient balance" (1113); the plan searches and reads
-/// through its hosted MCP servers instead (see `zai_mcp`). DeepSeek's
-/// Search and Fetch serve every DeepSeek key, paid per use; a configured
-/// `search_url` stays its search backend too.
+/// explicit choice over Kimi's own search, which is paid per use with a
+/// pay-per-token key, and there only on the platform's hosts. A GLM Coding
+/// Plan brings none: Z.AI's `/web_search` and `/reader` are paid per use and
+/// answer a Coding Plan key "Insufficient balance" (1113); the plan searches
+/// and reads through its hosted MCP servers instead (see `zai_mcp`).
+/// DeepSeek's Search and Fetch serve every DeepSeek key, paid per use; a
+/// configured `search_url` stays its search backend too.
 pub fn clients(cli: &Cli, provider: &str) -> NativeWeb {
     match provider {
         "glm" | "zai" if cli.billing.unwrap_or_default() == Billing::Api => zai_clients(cli),
-        "kimi" if cli.billing.unwrap_or_default() == Billing::Subscription => kimi_clients(cli),
+        "kimi" => match cli.billing.unwrap_or_default() {
+            Billing::Subscription => kimi_clients(cli),
+            Billing::Api => kimi_platform_clients(cli),
+        },
         "deepseek" => deepseek_clients(cli),
         _ => NativeWeb::default(),
     }
@@ -109,6 +117,34 @@ fn kimi_clients(cli: &Cli) -> NativeWeb {
     }
 }
 
+fn kimi_platform_clients(cli: &Cli) -> NativeWeb {
+    let base = crate::provider_setup::resolve_base_url(
+        cli,
+        "kimi",
+        Billing::Api,
+        cli.region.unwrap_or_default(),
+    );
+    if !is_platform_endpoint(&base) {
+        return NativeWeb::default();
+    }
+    let Some(key) = crate::provider_setup::resolve_api_key(cli, "kimi") else {
+        return NativeWeb::default();
+    };
+    let headers = crate::provider_setup::custom_headers(cli, "kimi").unwrap_or_default();
+    let Ok(tools) = KimiPlatformTools::new(&base, &key, headers) else {
+        return NativeWeb::default();
+    };
+    let tools = Arc::new(tools);
+    NativeWeb {
+        search: cli.search_url.is_none().then(|| {
+            Arc::new(KimiPlatformSearchClient {
+                tools: Arc::clone(&tools),
+            }) as Arc<dyn WebSearchClient>
+        }),
+        reader: Some(Arc::new(ServiceReader(tools))),
+    }
+}
+
 fn deepseek_clients(cli: &Cli) -> NativeWeb {
     let Some(key) = crate::provider_setup::resolve_api_key(cli, "deepseek") else {
         return NativeWeb::default();
@@ -149,6 +185,22 @@ impl WebSearchClient for KimiWebSearchClient {
     }
 }
 
+/// `web_search` through the Kimi platform's Web Search Pro.
+pub struct KimiPlatformSearchClient {
+    tools: Arc<KimiPlatformTools>,
+}
+
+#[async_trait]
+impl WebSearchClient for KimiPlatformSearchClient {
+    async fn search(&self, query: &str, _question: Option<&str>) -> Result<String, String> {
+        self.tools
+            .search(query)
+            .await
+            .map(|hits| format_hits(query, &hits))
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// `web_search` through DeepSeek's Search API, which also hears the
 /// prompt behind the query.
 pub struct DeepseekWebSearchClient {
@@ -167,7 +219,7 @@ impl WebSearchClient for DeepseekWebSearchClient {
 }
 
 /// A provider's service that renders a page as Markdown: the Kimi Coding
-/// Plan's `/fetch`, or DeepSeek's Fetch API.
+/// Plan's `/fetch`, the Kimi platform's URL Fetch, or DeepSeek's Fetch API.
 #[async_trait]
 trait PageService: Send + Sync {
     async fn fetch_page(&self, url: &str) -> Result<String, lm_bridge::errors::LlmError>;
@@ -175,6 +227,13 @@ trait PageService: Send + Sync {
 
 #[async_trait]
 impl PageService for KimiServices {
+    async fn fetch_page(&self, url: &str) -> Result<String, lm_bridge::errors::LlmError> {
+        self.fetch(url).await
+    }
+}
+
+#[async_trait]
+impl PageService for KimiPlatformTools {
     async fn fetch_page(&self, url: &str) -> Result<String, lm_bridge::errors::LlmError> {
         self.fetch(url).await
     }
@@ -219,20 +278,29 @@ mod tests {
         }
     }
 
-    /// The Coding Plan brings both clients; a configured `search_url` keeps
-    /// the search backend, and pay-per-token Kimi has no services.
+    /// Both billings bring both clients, and a configured `search_url` keeps
+    /// the search backend. A gateway in front of the platform has no tools.
     #[test]
-    fn kimi_coding_plan_brings_search_and_reader() {
-        let web = clients(&kimi_cli(None), "kimi");
-        assert!(web.search.is_some() && web.reader.is_some());
+    fn kimi_brings_search_and_reader_on_either_billing() {
+        for billing in [Billing::Subscription, Billing::Api] {
+            let cli = |search_url| Cli {
+                billing: Some(billing),
+                ..kimi_cli(search_url)
+            };
+            let web = clients(&cli(None), "kimi");
+            assert!(web.search.is_some() && web.reader.is_some(), "{billing:?}");
 
-        let web = clients(&kimi_cli(Some("https://s.example/?q={query}")), "kimi");
-        assert!(web.search.is_none(), "search_url overrides");
-        assert!(web.reader.is_some());
+            let web = clients(&cli(Some("https://s.example/?q={query}")), "kimi");
+            assert!(web.search.is_none(), "search_url overrides");
+            assert!(web.reader.is_some());
+        }
 
-        let mut api = kimi_cli(None);
-        api.billing = Some(Billing::Api);
-        let web = clients(&api, "kimi");
+        let gateway = Cli {
+            billing: Some(Billing::Api),
+            base_url: Some("https://gateway.example/v1".into()),
+            ..kimi_cli(None)
+        };
+        let web = clients(&gateway, "kimi");
         assert!(web.search.is_none() && web.reader.is_none());
 
         let web = clients(&kimi_cli(None), "openai");

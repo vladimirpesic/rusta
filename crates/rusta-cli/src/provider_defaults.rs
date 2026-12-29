@@ -47,12 +47,42 @@ pub fn model_env_var(provider: &str) -> Option<&'static str> {
 
 /// The model used when nothing else specifies one.
 ///
-/// The plan decides it: Kimi's subscription endpoint serves `kimi-for-coding`
-/// and the platform `kimi-k3.1-pro`, and neither knows the other's ids, so an
-/// id is not portable between the two doors. See [`crate::endpoints`].
+/// The plan decides it: Kimi's subscription endpoint serves `k3.2-flash` and
+/// the platform `kimi-k3.2-flash`, and neither knows the other's ids, so an id
+/// is not portable between the two doors. See [`crate::endpoints`].
 #[must_use]
 pub fn default_model(provider: &str, billing: Billing) -> Option<&'static str> {
     crate::endpoints::default_model(provider, billing)
+}
+
+/// What to tell the user of the models a session runs that their vendor has
+/// announced the end of: `model` on `provider`, and the sub-agent pool's.
+#[must_use]
+pub fn retirement_notices(
+    provider: &str,
+    model: Option<&str>,
+    pool: &crate::subagent_pool::SubagentConfig,
+) -> Vec<String> {
+    let pooled = pool.models.values().map(|entry| {
+        let provider = entry.provider.as_deref().unwrap_or(provider);
+        (provider, entry.model.as_str())
+    });
+    let mut notices: Vec<String> = Vec::new();
+    for (provider, model) in model.map(|m| (provider, m)).into_iter().chain(pooled) {
+        if provider != "kimi" {
+            continue;
+        }
+        if let Some(retirement) = lm_bridge::providers::kimi::retirement(model) {
+            let notice = format!(
+                "Kimi retires {model} {}: use {}",
+                retirement.when, retirement.replacement
+            );
+            if !notices.contains(&notice) {
+                notices.push(notice);
+            }
+        }
+    }
+    notices
 }
 
 /// Resolve the provider exactly as the runtime does.
@@ -163,20 +193,19 @@ mod tests {
     #[test]
     fn environment_wins_over_default() {
         let src = resolve_model_with("kimi", None, Billing::default(), |v| {
-            (v == "KIMI_MODEL_NAME").then(|| "kimi-for-coding".to_string())
+            (v == "KIMI_MODEL_NAME").then(|| "k3.1-pro".to_string())
         });
         assert_eq!(
             src,
             ModelSource::Environment {
                 var: "KIMI_MODEL_NAME",
-                model: "kimi-for-coding".into()
+                model: "k3.1-pro".into()
             }
         );
     }
 
-    /// The defaults are the models the user runs: GLM-5.4 on the Coding Plan
-    /// and GLM-5.3 per token, Kimi K2.8 Preview on the Coding Plan and K3.1
-    /// Pro per token, and DeepSeek V4.1-Flash.
+    /// The defaults: GLM-5.4 and Kimi K3.2 Flash on either billing, and
+    /// DeepSeek V4.1-Flash.
     #[test]
     fn falls_back_to_the_recommended_provider_default() {
         assert_eq!(
@@ -185,15 +214,15 @@ mod tests {
         );
         assert_eq!(
             resolve_model_with("glm", None, Billing::Api, no_env),
-            ModelSource::Default("glm-5.3".into())
+            ModelSource::Default("glm-5.4".into())
         );
         assert_eq!(
             resolve_model_with("kimi", None, Billing::Subscription, no_env),
-            ModelSource::Default("kimi-for-coding".into())
+            ModelSource::Default("k3.2-flash".into())
         );
         assert_eq!(
             resolve_model_with("kimi", None, Billing::Api, no_env),
-            ModelSource::Default("kimi-k3.1-pro".into())
+            ModelSource::Default("kimi-k3.2-flash".into())
         );
         assert_eq!(
             resolve_model_with("openai", None, Billing::default(), no_env),
@@ -265,5 +294,37 @@ mod tests {
     #[test]
     fn default_provider_is_valid() {
         assert!(VALID_PROVIDERS.contains(&DEFAULT_PROVIDER));
+    }
+
+    /// A retiring model is named once with its replacement, the sub-agent
+    /// pool's too; other providers' models never are.
+    #[test]
+    fn retiring_models_are_named_with_their_replacement() {
+        use crate::subagent_pool::{SubagentConfig, SubagentModel};
+        let mut pool = SubagentConfig::default();
+        for (name, model, provider) in [
+            ("same", "kimi-for-coding", None),
+            ("old", "kimi-k2.7-code", Some("kimi")),
+            ("gateway", "kimi-k2.6", Some("openai")),
+        ] {
+            pool.models.insert(
+                name.to_string(),
+                SubagentModel {
+                    model: model.to_string(),
+                    provider: provider.map(str::to_string),
+                    ..SubagentModel::default()
+                },
+            );
+        }
+        assert_eq!(
+            retirement_notices("kimi", Some("kimi-for-coding"), &pool),
+            [
+                "Kimi retires kimi-for-coding on January 12, 2027: use k3.2-flash",
+                "Kimi retires kimi-k2.7-code by the end of December 2026: use kimi-k3.2-flash",
+            ]
+        );
+        let none = SubagentConfig::default();
+        assert!(retirement_notices("kimi", Some("k3.2-flash"), &none).is_empty());
+        assert!(retirement_notices("openai", Some("kimi-k2.6"), &none).is_empty());
     }
 }

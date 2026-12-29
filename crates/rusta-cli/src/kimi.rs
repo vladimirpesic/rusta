@@ -79,6 +79,7 @@ mod tests {
             video_in: true,
             dynamic_tools: true,
             efforts: Some(EffortLadder::standard("high")),
+            folded: false,
         }]);
         assert_eq!(
             lines,
