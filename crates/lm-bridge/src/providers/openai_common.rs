@@ -573,8 +573,6 @@ pub fn classify_api_error(status: reqwest::StatusCode, body: &str, retry_hint: b
         // "prompt tokens + max_tokens exceeds the model specification".
         || lower.contains("exceeds the model specification")
         || lower.contains("exceeded model token limit")
-        // Z.AI code 1261, "Prompt too long".
-        || body.contains("1261")
         || error_code_is_context_overflow(body);
 
     if is_context_overflow {
@@ -631,16 +629,16 @@ fn error_message(body: &str) -> Option<String> {
         .map(String::from)
 }
 
-/// Whether `error.<field>` equals `expected`.
+/// Whether `error.<field>` equals `expected`, given as a string or a number.
 fn error_field_is(body: &str, field: &str, expected: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return false;
     };
-    value
-        .get("error")
-        .and_then(|e| e.get(field))
-        .and_then(|c| c.as_str())
-        == Some(expected)
+    match value.get("error").and_then(|e| e.get(field)) {
+        Some(Value::String(given)) => given == expected,
+        Some(Value::Number(given)) => given.to_string() == expected,
+        _ => false,
+    }
 }
 
 /// Parse a JSON error body and check whether the error code equals `expected`.
@@ -650,6 +648,7 @@ fn error_code_is(body: &str, expected: &str) -> bool {
 
 /// Parse a JSON error body and detect known context-overflow error codes.
 fn error_code_is_context_overflow(body: &str) -> bool {
+    // Z.AI's "Prompt too long".
     error_code_is(body, "1261")
         || error_code_is(body, "context_length_exceeded")
         || error_code_is(body, "context_overflow")
@@ -1067,6 +1066,17 @@ mod tests {
     /// Z.AI code 1261, "Prompt too long".
     #[test]
     fn zai_1261_is_a_context_overflow() {
+        let numeric = r#"{"error":{"code":1261,"message":"Prompt"}}"#;
+        assert!(matches!(
+            classify_api_error(StatusCode::BAD_REQUEST, numeric, false),
+            LlmError::ApiContextOverflow
+        ));
+        // The digits alone, inside some other number, say nothing.
+        let other = r#"{"error":{"code":"1210","message":"max_tokens 512610 is not allowed"}}"#;
+        assert!(matches!(
+            classify_api_error(StatusCode::BAD_REQUEST, other, false),
+            LlmError::ApiStatus { .. }
+        ));
         let body = r#"{"error":{"code":"1261","message":"Prompt too long"}}"#;
         assert!(classify_api_error(StatusCode::BAD_REQUEST, body, false).is_context_overflow());
     }
