@@ -1,4 +1,3 @@
-use std::io;
 use std::sync::Arc;
 
 use agent_core::{Agent, Llm, PermissionMode};
@@ -19,6 +18,10 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use tracing::{info, warn};
+
+// First, for its `print!` family to stand in for the standard one below.
+#[macro_use]
+mod output;
 
 mod approval;
 mod catalogs;
@@ -123,6 +126,8 @@ fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        // It would say on stderr that stderr cannot be written.
+        .log_internal_errors(false)
         .init();
 }
 
@@ -142,7 +147,9 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(cli::Commands::Completions { shell }) = &cli.command {
         let mut cmd = Cli::command();
-        generate(*shell, &mut cmd, "rusta", &mut io::stdout());
+        let mut script = Vec::new();
+        generate(*shell, &mut cmd, "rusta", &mut script);
+        print!("{}", String::from_utf8_lossy(&script));
         return Ok(());
     }
 

@@ -487,9 +487,8 @@ impl JsonPrinter {
 
     fn emit(&mut self, event: JsonEvent) {
         if let Ok(line) = serde_json::to_string(&event) {
-            let mut stdout = std::io::stdout().lock();
-            let _ = writeln!(stdout, "{line}");
-            let _ = stdout.flush();
+            println!("{line}");
+            let _ = std::io::stdout().flush();
         }
     }
 }
