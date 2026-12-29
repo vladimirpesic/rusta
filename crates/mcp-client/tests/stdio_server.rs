@@ -110,9 +110,8 @@ async fn test_stdio_mcp_server_discovery_and_call() {
 }
 
 /// A server that dies mid-session must not permanently break tool calls: after the
-/// transport drops, a subsequent call heals the connection (via `call_tool`'s
-/// reconnect-and-retry and/or the lifecycle loop) and succeeds, instead of failing
-/// the turn forever.
+/// transport drops, a subsequent call waits for the connection to be remade and
+/// succeeds, instead of failing the turn forever.
 #[tokio::test]
 async fn test_stdio_mcp_server_survives_midsession_death() {
     let (manager, _events) = McpConnectionManager::new(vec![echo_config()], Default::default());
@@ -155,6 +154,53 @@ async fn test_stdio_mcp_server_survives_midsession_death() {
         "unexpected post-recovery: {}",
         after.text()
     );
+
+    manager.stop_all();
+}
+
+/// A connection lost with a call under way: the server may have done the work
+/// already, so the call is not sent again unless the tool is declared
+/// read-only. Either way the server is connected again for the next call.
+#[tokio::test]
+async fn a_call_cut_off_is_repeated_only_where_that_is_harmless() {
+    let temp = tempfile::tempdir().unwrap();
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vanishing_server.py");
+    let config = McpServerConfig {
+        name: "vanishing".to_string(),
+        args: vec![script.to_string_lossy().to_string()],
+        ..echo_config()
+    };
+    let (manager, _events) = McpConnectionManager::new(vec![config], Default::default());
+    manager.start_all().await;
+    wait_connected(&manager, "vanishing").await;
+    let server = manager.get("vanishing").expect("server handle missing");
+    let call = async |tool: &str| {
+        let log = temp.path().join(tool);
+        let result = server
+            .call_tool(tool, Some(serde_json::json!({ "log": log })))
+            .await;
+        let calls = std::fs::read_to_string(&log).unwrap().lines().count();
+        (result, calls)
+    };
+
+    let (result, calls) = call("work").await;
+    let error = result.expect_err("the outcome is unknown").to_string();
+    assert_eq!(calls, 1, "the call reached the server once");
+    assert!(
+        error.contains("lost during the call to 'work'")
+            && error.contains("Check before calling it again"),
+        "{error}"
+    );
+
+    // The next call waits for the connection to be remade.
+    let (result, calls) = call("work").await;
+    assert_eq!(result.expect("the server is back").text(), "call 2");
+    assert_eq!(calls, 2);
+
+    let (result, calls) = call("look").await;
+    assert_eq!(result.expect("a read is repeated").text(), "call 2");
+    assert_eq!(calls, 2);
 
     manager.stop_all();
 }

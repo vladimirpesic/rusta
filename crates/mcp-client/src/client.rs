@@ -518,19 +518,27 @@ fn convert_tool(tool: rmcp::model::Tool) -> McpToolInfo {
 
 /// Returns true if the error looks like an authentication failure.
 pub fn is_auth_error(error: &ServiceError) -> bool {
-    let text = format!("{error}");
-    text.contains("401")
-        || text.contains("403")
-        || text.to_lowercase().contains("unauthorized")
-        || text.to_lowercase().contains("forbidden")
+    names_auth_failure(&error.to_string())
 }
 
-/// Returns true if the error is a JSON-RPC method-not-found or invalid-params error.
+/// Whether `text` says the credentials were refused: in words, or as the
+/// number 401 or 403 standing by itself.
+pub(crate) fn names_auth_failure(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| matches!(word, "401" | "403"))
+}
+
+/// Returns true if the error is a JSON-RPC method-not-found or invalid-params
+/// error: the server turned the call away without running it.
 pub fn is_method_missing_error(error: &ServiceError) -> bool {
     match error {
         ServiceError::McpError(err) => matches!(
             err.code.0,
-            -32603..=-32601 // MethodNotFound | InvalidParams | InternalError
+            -32602 | -32601 // InvalidParams | MethodNotFound
         ),
         _ => false,
     }
@@ -556,10 +564,23 @@ pub enum McpError {
     #[error("MCP service error: {0}")]
     Service(#[source] Box<rmcp::service::ServiceError>),
 
+    /// The connection attempt was called off: the manager stops, or starts
+    /// over with new credentials.
+    #[error("the connection attempt was cancelled")]
+    Cancelled,
+
     /// The server rejected its credentials during a call; the message says
     /// how re-authorization proceeds.
     #[error("{0}")]
     Unauthorized(String),
+
+    /// The connection was lost with a call under way, and calling the tool
+    /// twice is not known to be harmless.
+    #[error(
+        "The connection to MCP server '{server}' was lost during the call to '{tool}', so \
+         whether it took effect is not known. Check before calling it again."
+    )]
+    Interrupted { server: String, tool: String },
 }
 
 /// A server's stderr tail, set off from the error it explains.
@@ -588,6 +609,39 @@ mod error_tests {
         let err = McpError::Config("missing command".to_string());
         assert!(err.is_fatal());
         assert!(!err.is_transient());
+    }
+
+    /// Credentials are refused in words, or by a status standing by itself;
+    /// digits inside another number say nothing.
+    #[test]
+    fn an_auth_failure_is_named_not_guessed() {
+        for refused in [
+            "HTTP 401",
+            "status 403: no",
+            "401 Unauthorized",
+            "Forbidden",
+            "(code=401)",
+        ] {
+            assert!(names_auth_failure(refused), "{refused}");
+        }
+        for other in ["row 14012 is missing", "port 4030 is taken", "id a401"] {
+            assert!(!names_auth_failure(other), "{other}");
+        }
+    }
+
+    /// Only a call the server turned away unrun may be sent again.
+    #[test]
+    fn an_internal_error_is_not_a_missing_method() {
+        let error = |code| {
+            ServiceError::McpError(rmcp::ErrorData::new(
+                rmcp::model::ErrorCode(code),
+                "no",
+                None,
+            ))
+        };
+        assert!(is_method_missing_error(&error(-32601)));
+        assert!(is_method_missing_error(&error(-32602)));
+        assert!(!is_method_missing_error(&error(-32603)));
     }
 
     #[test]

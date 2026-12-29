@@ -15,10 +15,13 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
-    client::{McpClient, McpError, McpToolInfo, is_auth_error, is_method_missing_error},
+    client::{
+        McpClient, McpError, McpToolInfo, is_auth_error, is_method_missing_error,
+        names_auth_failure,
+    },
     config::{McpDefaults, McpServerConfig},
     oauth::{self, CredentialStore, OAuthError, OAuthToken, PkcePair, random_state, redirect_uri},
     tool::McpTool,
@@ -241,6 +244,8 @@ pub struct ServerHandle {
     tool_annotations: Mutex<HashMap<String, Option<ToolAnnotations>>>,
     /// Original tool name -> input schema property names, used for argument remapping.
     tool_properties: Mutex<HashMap<String, Vec<String>>>,
+    /// The original names of the tools that are harmless to call twice.
+    repeatable_tools: Mutex<HashSet<String>>,
     /// Notified when the server says its tools changed
     /// (`notifications/tools/list_changed`): they are listed again.
     tools_changed: Arc<tokio::sync::Notify>,
@@ -328,6 +333,7 @@ impl ServerHandle {
             tools: Mutex::new(Vec::new()),
             tool_annotations: Mutex::new(HashMap::new()),
             tool_properties: Mutex::new(HashMap::new()),
+            repeatable_tools: Mutex::new(HashSet::new()),
             tools_changed: Arc::new(tokio::sync::Notify::new()),
             task_cancel: CancellationToken::new(),
             connection_cancel: Mutex::new(CancellationToken::new()),
@@ -472,6 +478,8 @@ impl ServerHandle {
                         }
                     }
                 }
+                // The manager stopped, or a new attempt was asked for.
+                Err(McpError::Cancelled) => continue,
                 Err(e) => {
                     let is_fatal = e.is_fatal();
                     let token_acquired = self.handle_connection_error(e).await;
@@ -494,10 +502,8 @@ impl ServerHandle {
     /// and completed successfully, meaning the caller should reconnect immediately.
     async fn handle_connection_error(&self, error: McpError) -> bool {
         let is_auth = matches!(&error, McpError::Service(err) if is_auth_error(err.as_ref()))
-            || matches!(&error, McpError::Init { source, .. } if {
-                let text = format!("{source}");
-                text.contains("401") || text.contains("403")
-            });
+            || matches!(&error, McpError::Init { source, .. }
+                if names_auth_failure(&source.to_string()));
         let msg = format!("{error}");
         if !is_auth {
             self.set_status(McpStatus::Failed(msg.clone()), Some(msg))
@@ -766,7 +772,7 @@ impl ServerHandle {
 
         tokio::select! {
             _ = connection_cancel.cancelled() => {
-                Err(McpError::Config("connection cancelled".to_string()))
+                Err(McpError::Cancelled)
             }
             result = tokio::time::timeout(self.config.startup_timeout(), connect_fut) => {
                 result.map_err(|_| {
@@ -816,8 +822,10 @@ impl ServerHandle {
             guard.drain(..).map(|t| (t.name.clone(), t)).collect();
         let old_annotations = std::mem::take(&mut *annotations_guard);
         properties_guard.clear();
+        let mut repeatable_guard = self.repeatable_tools.lock().await;
+        repeatable_guard.clear();
 
-        let mut taken = std::collections::HashSet::new();
+        let mut taken = HashSet::new();
         let mut preloaded = Vec::new();
         if deferred {
             for name in self.config.preload.iter().flatten() {
@@ -854,6 +862,12 @@ impl ServerHandle {
                 added.push(mcp_tool);
             }
             properties_guard.insert(tool.name.clone(), schema_properties(&tool.parameters));
+            if annotations
+                .as_ref()
+                .is_some_and(|a| a.read_only_hint == Some(true) || a.idempotent_hint == Some(true))
+            {
+                repeatable_guard.insert(tool.name.clone());
+            }
             annotations_guard.insert(qualified, annotations);
             guard.push(definition);
         }
@@ -889,6 +903,13 @@ impl ServerHandle {
         self.tools.lock().await.clear();
         self.tool_annotations.lock().await.clear();
         self.tool_properties.lock().await.clear();
+        self.repeatable_tools.lock().await.clear();
+    }
+
+    /// Whether calling the tool of this original name a second time is
+    /// harmless: the server declares it read-only or idempotent.
+    async fn is_repeatable(&self, original_name: &str) -> bool {
+        self.repeatable_tools.lock().await.contains(original_name)
     }
 
     /// Return the original tool names currently known for this server.
@@ -973,20 +994,22 @@ impl ServerHandle {
         Some(tokio::time::Instant::now() + until_expiry.saturating_sub(oauth::REFRESH_AHEAD))
     }
 
-    /// Call a tool by its original (unqualified) name with timeout, rediscovery, and one retry.
+    /// Call a tool by its original (unqualified) name, within the server's tool
+    /// timeout.
+    ///
+    /// The call is sent a second time only where the first is known not to
+    /// have run, or running it twice is harmless: after an unauthorized answer
+    /// once the token is refreshed, after a "no such method" once the tools
+    /// are listed again, and after a lost connection for a tool the server
+    /// declares read-only or idempotent.
     pub async fn call_tool(
         &self,
         original_name: &str,
         arguments: Option<serde_json::Value>,
     ) -> Result<crate::client::McpToolOutput, McpError> {
-        let client = {
-            let guard = self.client.lock().await;
-            guard
-                .as_ref()
-                .ok_or_else(|| McpError::Config("server is not connected".to_string()))?
-                .clone()
-        };
-
+        let client = self.live_client().await?;
+        // Read before the call: a lost connection clears the tools.
+        let repeatable = self.is_repeatable(original_name).await;
         let timeout = self.config.tool_timeout();
         let result =
             tokio::time::timeout(timeout, client.call_tool(original_name, arguments.clone()))
@@ -1018,12 +1041,18 @@ impl ServerHandle {
                         }))
                     })?
             }
-            // The transport died mid-call — the child process almost certainly
-            // exited, so the request never completed on a live connection and
-            // recovering it cannot double-execute. Reconnect once and retry on the
-            // fresh client, turning a dropped MCP server into a slow call rather
-            // than a failed turn. Every failure where the transport is still open
-            // (a real tool error, a timeout) falls through and is returned as-is.
+            // The transport died mid-call. The server may have run the call
+            // before it went, so only a tool that is harmless to run twice is
+            // called again, once, on a fresh connection. Every failure where
+            // the transport is still open (a real tool error, a timeout) falls
+            // through and is returned as it is.
+            Err(_) if client.is_transport_closed() && !repeatable => {
+                self.hasten_reconnect().await;
+                Err(McpError::Interrupted {
+                    server: self.config.name.clone(),
+                    tool: original_name.to_string(),
+                })
+            }
             Err(other) if client.is_transport_closed() => {
                 match self.await_reconnected_client().await {
                     Some(fresh) => {
@@ -1191,24 +1220,54 @@ impl ServerHandle {
         }
     }
 
-    /// Wait, bounded, for the lifecycle loop to reconnect after a mid-call
-    /// transport death and return a fresh, live client — or `None` if none becomes
-    /// healthy in time. Nudges the loop to reconnect now (the same mechanism
-    /// [`Self::authenticate`] uses) instead of waiting for the close watcher.
-    async fn await_reconnected_client(&self) -> Option<Arc<McpClient>> {
-        self.connection_cancel.lock().await.cancel();
+    /// The connection a call goes out on. One lost since the last call is
+    /// waited for, as nothing was sent on it yet.
+    async fn live_client(&self) -> Result<Arc<McpClient>, McpError> {
+        if let Some(client) = self.client.lock().await.as_ref()
+            && !client.is_transport_closed()
+        {
+            return Ok(Arc::clone(client));
+        }
+        self.await_reconnected_client()
+            .await
+            .ok_or_else(|| McpError::Config("server is not connected".to_string()))
+    }
 
+    /// Have the lifecycle loop remake a connection that is lost now, instead
+    /// of when the close watcher next looks. A connection being made already
+    /// is left alone.
+    async fn hasten_reconnect(&self) {
+        let lost = self
+            .client
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|client| client.is_transport_closed());
+        if lost {
+            self.connection_cancel.lock().await.cancel();
+        }
+    }
+
+    /// Wait, for ten seconds at most, for the lifecycle loop to remake a lost
+    /// connection, and return its client. `None` when none is made in time, or
+    /// none will be: the server is disabled or waits for credentials.
+    async fn await_reconnected_client(&self) -> Option<Arc<McpClient>> {
+        self.hasten_reconnect().await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
             if let Some(client) = self.client.lock().await.as_ref()
                 && !client.is_transport_closed()
             {
                 return Some(Arc::clone(client));
             }
-            if tokio::time::Instant::now() >= deadline {
+            if matches!(
+                self.status().await,
+                McpStatus::Disabled | McpStatus::NeedsAuth
+            ) || tokio::time::Instant::now() >= deadline
+            {
                 return None;
             }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 

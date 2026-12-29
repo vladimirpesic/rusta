@@ -113,8 +113,13 @@ listed again at once: new tools are added and announced, dropped ones are
 reported removed, and a tool whose definition or annotations changed is
 replaced. When the model has loaded that tool and takes loaded tools on a system
 message, the new definition is sent again. A server that answers a call with
-"method not found" is listed again the same way. A server whose connection
-drops is reconnected.
+"method not found" is listed again the same way.
+
+A server whose connection drops is reconnected, and the next call waits for that.
+A call under way when it drops may have done its work already, so Rusta repeats
+it only for a tool the server declares read-only or idempotent (`readOnlyHint`,
+`idempotentHint`), or one of a `read_only` server. For any other tool, the model
+is told that the outcome is not known and to check before calling again.
 
 ## Authentication
 
