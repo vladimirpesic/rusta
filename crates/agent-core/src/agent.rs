@@ -6684,7 +6684,7 @@ mod tests {
             "a cancellation is not a failure: {logged}"
         );
 
-        // A genuine failure (the LLM errored) fires StopFailure instead.
+        // A genuine failure (the LLM errored for good) fires StopFailure instead.
         struct FailingLlm;
         #[async_trait]
         impl Llm for FailingLlm {
@@ -6698,9 +6698,7 @@ mod tests {
                 _callbacks: LlmCallbacks,
                 _cancel: &CancellationToken,
             ) -> Result<StepResult, lm_bridge::errors::LlmError> {
-                Err(lm_bridge::errors::LlmError::ApiConnection(
-                    "down".to_string(),
-                ))
+                Err(lm_bridge::errors::LlmError::Provider("refused".to_string()))
             }
         }
         let file = temp.path().join("events.log");
