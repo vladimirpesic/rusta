@@ -1015,6 +1015,8 @@ impl ContextMemory {
         let mut attempts = 0u32;
         let mut overflow_shrinks = 0usize;
         let mut transient_retries = 0u32;
+        // The reply that called tools and what it was told, once there was one.
+        let mut correction = Vec::new();
         loop {
             attempts += 1;
             if inputs.cancel.is_cancelled() {
@@ -1024,6 +1026,7 @@ impl ContextMemory {
             request.push(system.clone());
             request.extend(messages.iter().cloned());
             request.push(instruction.clone());
+            request.extend(correction.iter().cloned());
             let exhausted = attempts >= max_attempts;
             let result = llm
                 .summarize(
@@ -1037,6 +1040,17 @@ impl ContextMemory {
                 Ok(step) => {
                     if let Some(ledger) = inputs.ledger {
                         ledger.record(llm.model_name(), &step.usage);
+                    }
+                    // What it says beside its calls is about the work it went
+                    // on with, not a summary.
+                    if !step.message.tool_calls.is_empty() {
+                        if exhausted || !correction.is_empty() {
+                            return Err(SummaryFailure::Failed(
+                                "the model called tools instead of writing the summary".to_string(),
+                            ));
+                        }
+                        correction = context_compaction::reject_tool_calls(step.message);
+                        continue;
                     }
                     let text = step.message.text_content().trim().to_string();
                     let cut_off = step.finish_reason == Some(FinishReason::Length);
@@ -1857,6 +1871,77 @@ mod tests {
             matches!(notice, CompactionNotice::Evicted { .. }),
             "{notice:?}"
         );
+    }
+
+    /// A step that calls a tool, saying `text` beside the call.
+    fn calling_step(text: &str) -> StepResult {
+        let mut step = text_step(text, FinishReason::ToolCalls);
+        step.message.tool_calls =
+            vec![ToolCall::new("call-1", "bash").with_arguments(r#"{"command": "cargo te"#)];
+        step
+    }
+
+    /// A model that goes on with the work instead of summarizing it is told,
+    /// after the same conversation, that no tool runs; its words beside the
+    /// call are not the summary.
+    #[tokio::test]
+    async fn a_reply_that_calls_tools_is_not_the_summary() {
+        let mut ctx = crowded_context();
+        let llm = ScriptedSummarizer::new(vec![
+            Ok(calling_step("Let me run the tests.")),
+            Ok(text_step("the real summary", FinishReason::Stop)),
+        ]);
+        let cancel = CancellationToken::new();
+        let notice = ctx
+            .compact(
+                inputs(Some(&llm), &[], None, &cancel),
+                ctx.budget.block_threshold(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(notice, CompactionNotice::Summarized { .. }),
+            "{notice:?}"
+        );
+        let texts = texts(&ctx);
+        assert!(texts.iter().any(|t| t.contains("the real summary")));
+        assert!(!texts.iter().any(|t| t.contains("Let me run the tests.")));
+
+        let requests = llm.requests();
+        let (first, second) = (&requests[0].0, &requests[1].0);
+        assert_eq!(&second[..first.len()], first.as_slice());
+        let [call, answer] = &second[first.len()..] else {
+            panic!("expected the call and its answer: {second:?}");
+        };
+        // Cut-off arguments are not sent back as they came.
+        assert_eq!(call.tool_calls[0].arguments.as_deref(), Some("{}"));
+        assert_eq!(answer.tool_call_id.as_deref(), Some("call-1"));
+        assert!(answer.text_content().contains("Do not call any tools"));
+    }
+
+    /// A model that calls tools a second time writes no summary: the history
+    /// is kept and trimmed rather than replaced by what it said.
+    #[tokio::test]
+    async fn a_model_that_keeps_calling_tools_writes_no_summary() {
+        let mut ctx = crowded_context();
+        let llm = ScriptedSummarizer::new(vec![
+            Ok(calling_step("one")),
+            Ok(calling_step("two")),
+            Ok(text_step("too late", FinishReason::Stop)),
+        ]);
+        let cancel = CancellationToken::new();
+        let notice = ctx
+            .compact(
+                inputs(Some(&llm), &[], None, &cancel),
+                ctx.budget.block_threshold(),
+            )
+            .await
+            .unwrap();
+        let CompactionNotice::Evicted { reason, .. } = notice else {
+            panic!("expected an eviction, got {notice:?}");
+        };
+        assert!(reason.contains("called tools"), "{reason}");
+        assert_eq!(llm.requests().len(), 2);
     }
 
     /// An overflowing summarizer request is retried on less history.

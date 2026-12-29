@@ -460,6 +460,33 @@ pub fn render_compaction_instruction(
             })
 }
 
+/// What the summarizing model is shown after a reply that called tools: the
+/// reply, and a refusal of each call that asks for the summary again.
+/// Arguments that are not JSON (a call cut off half-way) go back empty, since
+/// a provider refuses a history that holds them.
+#[must_use]
+pub fn reject_tool_calls(mut reply: Message) -> Vec<Message> {
+    const REFUSAL: &str = "Error: no tool runs while the conversation is being compacted. Do not \
+        call any tools, and do not go on with the work: every message before the compaction \
+        instruction is history to summarize. Reply with the complete handoff summary, as text \
+        only.";
+    for call in &mut reply.tool_calls {
+        let is_json = call
+            .arguments
+            .as_deref()
+            .is_some_and(|text| serde_json::from_str::<serde_json::Value>(text).is_ok());
+        if !is_json {
+            call.arguments = Some("{}".to_string());
+        }
+    }
+    let refusals: Vec<Message> = reply
+        .tool_calls
+        .iter()
+        .map(|call| Message::tool_result(&call.id, REFUSAL))
+        .collect();
+    std::iter::once(reply).chain(refusals).collect()
+}
+
 /// Wrap a summary with the compaction-summary prefix.
 #[must_use]
 pub fn build_compaction_summary_text(summary: &str) -> String {
