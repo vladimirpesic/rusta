@@ -202,7 +202,10 @@ run for each, with `{{item}}` replaced by the member's item.
 - **Alone.** In swarm mode, `agent_swarm` must be the only tool call in its step.
   A step that pairs it with other calls, or makes two, is refused whole. Outside
   it, only the swarm is refused, and the other calls run.
-- **Pacing.** The first five members start at once, then one every 700 ms, up to
+- **Pacing.** The first member starts alone. The members' requests begin alike, so
+  the second starts once the first one's reply begins, when the provider's prompt
+  cache can serve what they share: at the latest after 10 seconds, or as soon as
+  the first member ends. The others follow, one every 700 ms, up to
   `swarm_max_concurrency` at a time (all, when unset), each within
   `swarm_timeout_ms`.
 - **The report** is an `<agent_swarm_result>`: a summary of the outcomes, and one

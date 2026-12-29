@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Agent;
 use crate::agent_loop::Llm;
+use crate::agent_loop::llm::LlmCallbacks;
 use crate::agent_loop::types::ExecutableToolContext;
 use crate::tools::builtin::agent::{RunOutcome, run_bounded};
 use crate::worktree::Worktree;
@@ -175,23 +176,30 @@ impl Place {
     }
 }
 
-/// Run the delegated `agent` on `prompt` within `limit`, then its check, then
+/// What a sub-agent's prompts run on.
+pub(crate) struct RunTerms<'a> {
+    pub llm: &'a dyn Llm,
+    pub cancel: &'a CancellationToken,
+    /// How long each prompt may take.
+    pub limit: Option<std::time::Duration>,
+    pub callbacks: LlmCallbacks,
+}
+
+/// Run the delegated `agent` on `prompt` by `terms`, then its check, then
 /// bring its work back from its `worktree`: how the run ended, and the lines
 /// its report ends with.
 pub(crate) async fn run(
     agent: &mut Agent,
-    llm: &dyn Llm,
     prompt: &str,
-    cancel: &CancellationToken,
-    limit: Option<std::time::Duration>,
+    terms: &RunTerms<'_>,
     delegation: &Delegation,
     worktree: Option<Worktree>,
 ) -> (RunOutcome, Vec<String>) {
-    let mut outcome = run_bounded(agent, llm, prompt, cancel, limit).await;
+    let mut outcome = run_bounded(agent, prompt, terms).await;
     let mut notes = Vec::new();
     if let Some(check) = &delegation.check {
         let note = if finished(&outcome) {
-            check_until_it_passes(agent, llm, check, cancel, limit, &mut outcome).await
+            check_until_it_passes(agent, check, terms, &mut outcome).await
         } else {
             format!("Check `{check}`: not run, as the sub-agent did not finish.")
         };
@@ -215,15 +223,13 @@ fn finished(outcome: &RunOutcome) -> bool {
 /// [`CHECK_RETURNS`] times: how the check ended, in a line or a few.
 async fn check_until_it_passes(
     agent: &mut Agent,
-    llm: &dyn Llm,
     check: &str,
-    cancel: &CancellationToken,
-    limit: Option<std::time::Duration>,
+    terms: &RunTerms<'_>,
     outcome: &mut RunOutcome,
 ) -> String {
     let mut returns = 0;
     loop {
-        let (passed, output) = match agent.run_check(check, cancel).await {
+        let (passed, output) = match agent.run_check(check, terms.cancel).await {
             Ok(ran) => ran,
             Err(why) => return format!("Check `{check}`: not run: {}", why.trim()),
         };
@@ -248,7 +254,7 @@ async fn check_until_it_passes(
             "Rusta ran your check `{check}`, and it failed:\n{output}\n\nFind the cause and fix \
              it, then say what you changed."
         );
-        *outcome = run_bounded(agent, llm, &follow_up, cancel, limit).await;
+        *outcome = run_bounded(agent, &follow_up, terms).await;
         if !finished(outcome) {
             return format!(
                 "Check `{check}`: failed, and the sub-agent did not finish fixing it. Its output:\n{}",

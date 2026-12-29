@@ -15,6 +15,8 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use lm_bridge::tool::Tool;
 use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::agent::{RunOutcome, new_agent_id, subagent_records_path};
@@ -24,6 +26,7 @@ use super::subagent::{
 use crate::delegation::Place;
 use crate::{
     Agent, ProfileRegistry,
+    agent_loop::llm::LlmCallbacks,
     agent_loop::types::{
         ExecutableTool, ExecutableToolContext, ExecutableToolResult, ForkSource, StopReason,
         ToolAccesses,
@@ -45,11 +48,12 @@ pub const MAX_AGENT_SWARM_SUBAGENTS: usize = 128;
 /// The type item-spawned sub-agents run as when `subagent_type` is omitted.
 const DEFAULT_SUBAGENT_TYPE: &str = "coder";
 
-/// Members launched at once before the rest are paced.
-const INITIAL_LAUNCH_LIMIT: usize = 5;
+/// How long the members after the first wait for its first output, at the
+/// most ([`WarmUp`]).
+const WARM_UP_LIMIT: Duration = Duration::from_secs(10);
 
-/// The pace after the first [`INITIAL_LAUNCH_LIMIT`]: a large swarm does not
-/// hit the provider with every first request at once.
+/// The pace after the second member: a large swarm does not hit the provider
+/// with every first request at once.
 const LAUNCH_INTERVAL: Duration = Duration::from_millis(700);
 
 const DESCRIPTION: &str = "Launch multiple subagents from one prompt template, existing agent resumes, or both.
@@ -74,6 +78,68 @@ pub const SWARM_MODE_OFF: &str = "Swarm mode is off, so agent_swarm did not run 
 const FORK_WITH_RESUME_UNAVAILABLE: &str = "Cannot set resume when forking the current context. Fork creates a new agent; resume continues an existing one.";
 const FORK_WITH_TYPE_UNAVAILABLE: &str = "Cannot set a different subagent_type when forking the current context. A fork inherits this agent's own agent type.";
 const FORK_WITH_MODEL_UNAVAILABLE: &str = "Cannot override the model when forking the current context. A fork inherits this agent's model.";
+
+/// Holds a swarm's other members back until its first one shows that the
+/// provider has read its request: the members' requests begin alike, and only
+/// a request already read is there for the provider's prompt cache to serve.
+struct WarmUp {
+    opened: watch::Sender<Option<Instant>>,
+    /// When the wait ends with nothing seen.
+    limit: Instant,
+}
+
+impl WarmUp {
+    fn new() -> Self {
+        Self {
+            opened: watch::Sender::new(None),
+            limit: Instant::now() + WARM_UP_LIMIT,
+        }
+    }
+
+    /// Let the other members start: the first one's output has begun, or it
+    /// ended without any.
+    fn open(&self) {
+        self.opened.send_if_modified(|opened| {
+            let first = opened.is_none();
+            opened.get_or_insert_with(Instant::now);
+            first
+        });
+    }
+
+    /// Wait until the members may start, and return since when they could.
+    async fn opened(&self) -> Instant {
+        let mut opened = self.opened.subscribe();
+        let seen = tokio::time::timeout_at(self.limit, opened.wait_for(Option::is_some));
+        match seen.await {
+            Ok(Ok(at)) => at.unwrap_or(self.limit),
+            Ok(Err(_)) | Err(_) => self.limit,
+        }
+    }
+
+    /// Callbacks that open it at the first thing the model streams.
+    fn on_first_output(self: &Arc<Self>) -> LlmCallbacks {
+        let on_delta = || {
+            let warm_up = Arc::clone(self);
+            move |_: &str| warm_up.open()
+        };
+        let warm_up = Arc::clone(self);
+        LlmCallbacks {
+            on_text_delta: Some(Arc::new(on_delta())),
+            on_think_delta: Some(Arc::new(on_delta())),
+            on_tool_call_delta: Some(Arc::new(move |_| warm_up.open())),
+            ..LlmCallbacks::default()
+        }
+    }
+}
+
+/// Opens a [`WarmUp`] when the first member is done with, however it ended.
+struct OpenWhenDone(Arc<WarmUp>);
+
+impl Drop for OpenWhenDone {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
 
 pub struct AgentSwarmTool {
     tool: Tool,
@@ -768,22 +834,27 @@ impl ExecutableTool for AgentSwarmTool {
             specs.len()
         );
 
-        // Members start the first few at once, then one per interval,
-        // `swarm_max_concurrency` at a time, each within `swarm_timeout_ms`.
-        // Results keep the members' order.
+        // The first member starts alone, the second once the first one's
+        // request is in the provider's cache, and the others one per interval
+        // after that, `swarm_max_concurrency` at a time, each within
+        // `swarm_timeout_ms`. Results keep the members' order.
         let limit = ctx.swarm_timeout;
         let concurrency = ctx.swarm_max_concurrency.unwrap_or(specs.len()).max(1);
-        let started_at = tokio::time::Instant::now();
+        let warm_up = Arc::new(WarmUp::new());
+        let warm_up = &warm_up;
         let plan = &plan;
         let fork_source = fork_source.as_ref();
         let mut results: Vec<(usize, MemberResult)> =
             futures::stream::iter(specs.into_iter().enumerate())
                 .map(|(index, spec)| async move {
                     let spec = &spec;
-                    let delay = LAUNCH_INTERVAL
-                        * u32::try_from(index.saturating_sub(INITIAL_LAUNCH_LIMIT - 1))
-                            .unwrap_or(u32::MAX);
-                    tokio::time::sleep_until(started_at + delay).await;
+                    let leads = index == 0;
+                    let _done = leads.then(|| OpenWhenDone(Arc::clone(warm_up)));
+                    if !leads {
+                        let later = u32::try_from(index - 1).unwrap_or(u32::MAX);
+                        let opened = warm_up.opened().await;
+                        tokio::time::sleep_until(opened + LAUNCH_INTERVAL * later).await;
+                    }
                     let delegation = match spec {
                         Spec::Spawn { item, .. } => {
                             plan.delegation.for_item(PROMPT_TEMPLATE_PLACEHOLDER, item)
@@ -839,15 +910,22 @@ impl ExecutableTool for AgentSwarmTool {
                             );
                         }
                     };
-                    let cancel = CancellationToken::new();
+                    let terms = crate::delegation::RunTerms {
+                        llm: llm.as_ref(),
+                        cancel: &CancellationToken::new(),
+                        limit,
+                        callbacks: if leads {
+                            warm_up.on_first_output()
+                        } else {
+                            LlmCallbacks::default()
+                        },
+                    };
                     let prompt =
                         format!("{}{}", place.briefing(&delegation, &ctx.cwd), spec.prompt());
                     let (outcome, notes) = crate::delegation::run(
                         &mut agent,
-                        llm.as_ref(),
                         &prompt,
-                        &cancel,
-                        limit,
+                        &terms,
                         &delegation,
                         place.worktree,
                     )
@@ -886,6 +964,99 @@ mod tests {
 
     fn specs_for(input: Value) -> Result<Vec<Spec>, String> {
         specs(&plan(input)?)
+    }
+
+    /// A swarm's model: it streams its first word after `first_output`, or never,
+    /// then answers after `rest`, or fails at once when it has no answer; it
+    /// notes when each request arrived.
+    struct TimedLlm {
+        first_output: Option<Duration>,
+        rest: Option<Duration>,
+        started: Instant,
+        arrivals: std::sync::Mutex<Vec<Duration>>,
+    }
+
+    #[async_trait]
+    impl crate::agent_loop::Llm for TimedLlm {
+        fn model_name(&self) -> &str {
+            "timed"
+        }
+
+        async fn chat(
+            &self,
+            _messages: Vec<lm_bridge::message::Message>,
+            _tools: Vec<Tool>,
+            callbacks: LlmCallbacks,
+            _cancel: &CancellationToken,
+        ) -> Result<crate::agent_loop::types::StepResult, lm_bridge::errors::LlmError> {
+            self.arrivals.lock().unwrap().push(self.started.elapsed());
+            let Some(rest) = self.rest else {
+                return Err(lm_bridge::errors::LlmError::Config("no such model".into()));
+            };
+            if let Some(first_output) = self.first_output {
+                tokio::time::sleep(first_output).await;
+                if let Some(on_think_delta) = &callbacks.on_think_delta {
+                    on_think_delta("hm");
+                }
+            }
+            tokio::time::sleep(rest).await;
+            Ok(crate::agent_loop::types::StepResult {
+                message: lm_bridge::message::Message::assistant_text("done"),
+                usage: lm_bridge::usage::TokenUsage::empty(),
+                finish_reason: Some(lm_bridge::provider::FinishReason::Stop),
+                response_id: None,
+                stop_reason: None,
+            })
+        }
+    }
+
+    /// When the four members of a swarm made their first request, in tenths of
+    /// a second.
+    async fn arrivals(first_output: Option<Duration>, rest: Option<Duration>) -> Vec<u128> {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = Arc::new(TimedLlm {
+            first_output,
+            rest,
+            started: Instant::now(),
+            arrivals: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = ExecutableToolContext {
+            llm: Some(llm.clone()),
+            cwd: dir.path().to_path_buf(),
+            background: Arc::new(crate::background::BackgroundManager::with_data_dir(
+                dir.path().to_path_buf(),
+            )),
+            ..ExecutableToolContext::default()
+        };
+        let switch = Arc::new(AtomicBool::new(true));
+        AgentSwarmTool::default()
+            .with_swarm_mode(switch)
+            .execute(
+                json!({
+                    "description": "work",
+                    "prompt_template": "work on {{item}}",
+                    "items": ["one", "two", "three", "four"]
+                }),
+                &ctx,
+                "tc",
+            )
+            .await;
+        let arrivals = llm.arrivals.lock().unwrap();
+        arrivals.iter().map(|at| at.as_millis() / 100).collect()
+    }
+
+    /// The first member's request goes out alone. The second follows its first
+    /// output — or its end, or ten seconds with neither — and the others come
+    /// one at a time after that.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_member_warms_the_cache_for_the_others() {
+        let long = Some(Duration::from_secs(60));
+        let streamed = arrivals(Some(Duration::from_secs(2)), long).await;
+        assert_eq!(streamed, [0, 20, 27, 34]);
+        let silent = arrivals(None, long).await;
+        assert_eq!(silent, [0, 100, 107, 114]);
+        let failed = arrivals(None, None).await;
+        assert_eq!(failed, [0, 0, 7, 14]);
     }
 
     /// The swarm runs only while the switch it is given is on, which only

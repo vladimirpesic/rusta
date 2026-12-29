@@ -452,10 +452,13 @@ impl ExecutableTool for AgentTool {
 
                     let (outcome, notes) = crate::delegation::run(
                         &mut agent,
-                        llm.as_ref(),
                         &prompt,
-                        &combined,
-                        limit,
+                        &crate::delegation::RunTerms {
+                            llm: llm.as_ref(),
+                            cancel: &combined,
+                            limit,
+                            callbacks: crate::LlmCallbacks::default(),
+                        },
                         &delegation,
                         worktree,
                     )
@@ -472,10 +475,13 @@ impl ExecutableTool for AgentTool {
 
         let (outcome, notes) = crate::delegation::run(
             &mut agent,
-            llm.as_ref(),
             &prompt,
-            &cancel,
-            limit,
+            &crate::delegation::RunTerms {
+                llm: llm.as_ref(),
+                cancel: &cancel,
+                limit,
+                callbacks: crate::LlmCallbacks::default(),
+            },
             &delegation,
             worktree,
         )
@@ -522,27 +528,26 @@ pub(crate) struct RunOutcome {
     pub timed_out: Option<std::time::Duration>,
 }
 
-/// Run a sub-agent's prompt within `limit`. At the deadline its cancel token
+/// Run a sub-agent's prompt within `terms.limit`. At the deadline its cancel token
 /// fires and it gets [`SUBAGENT_CANCEL_GRACE`] to unwind; one that does not
 /// is dropped.
 pub(crate) async fn run_bounded(
     agent: &mut Agent,
-    llm: &dyn crate::agent_loop::Llm,
     prompt: &str,
-    cancel: &CancellationToken,
-    limit: Option<std::time::Duration>,
+    terms: &crate::delegation::RunTerms<'_>,
 ) -> RunOutcome {
     let outcome = async {
-        let run = agent.prompt(llm, prompt, cancel);
+        let run =
+            agent.prompt_with_callbacks(terms.llm, prompt, terms.callbacks.clone(), terms.cancel);
         tokio::pin!(run);
-        if let Some(limit) = limit {
+        if let Some(limit) = terms.limit {
             match tokio::time::timeout(limit, &mut run).await {
                 Ok(result) => RunOutcome {
                     result,
                     timed_out: None,
                 },
                 Err(_) => {
-                    cancel.cancel();
+                    terms.cancel.cancel();
                     let result = tokio::time::timeout(SUBAGENT_CANCEL_GRACE, &mut run)
                         .await
                         .unwrap_or(Err(crate::errors::AgentError::Interrupted));
@@ -679,7 +684,8 @@ mod tests {
 
         /// Answers after `delay`, or waits for cancellation when `hang`, counts
         /// how many calls are in flight at once, and keeps the system prompt
-        /// of each call. One made with `together` first waits for that many
+        /// of each call. It streams its answer's first word at once. One made with
+        /// `together` first waits for that many
         /// calls to be in flight, so a test of overlap does not depend on how
         /// fast its callers reach the call.
         struct PacedLlm {
@@ -728,10 +734,13 @@ mod tests {
                 &self,
                 messages: Vec<Message>,
                 _tools: Vec<Tool>,
-                _callbacks: LlmCallbacks,
+                callbacks: LlmCallbacks,
                 cancel: &CancellationToken,
             ) -> Result<StepResult, lm_bridge::errors::LlmError> {
                 *self.prompts.lock().unwrap() += 1;
+                if let Some(on_text_delta) = &callbacks.on_text_delta {
+                    on_text_delta("finished");
+                }
                 if let Some(system) = messages
                     .iter()
                     .find(|m| m.role == lm_bridge::message::Role::System)
