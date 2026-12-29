@@ -8,7 +8,7 @@ use crate::{
     agent_loop::tool_call::run_tool_call_batch,
     agent_loop::tool_dedup::ToolCallDeduplicator,
     agent_loop::types::ExecutableToolContext,
-    context::{CompactMode, CompactionInputs, ContextMemory},
+    context::{CompactionInputs, ContextMemory},
     errors::AgentError,
     permissions::PermissionEngine,
     tool_disclosure::ToolDisclosureState,
@@ -291,6 +291,7 @@ pub(crate) async fn compact_context(
                 tools: run.tools,
                 todo,
                 instruction: run.instruction,
+                requested: run.trigger == CompactionTrigger::Manual,
                 cancel: run.cancel,
                 ledger: Some(&run.tool_ctx.usage_ledger),
             },
@@ -298,6 +299,11 @@ pub(crate) async fn compact_context(
         )
         .await?;
     tracing::info!("context compaction: {}", notice.describe());
+    if !matches!(notice, CompactionNotice::Unchanged { .. })
+        && let Some(running) = run.tool_ctx.background.running_reminder()
+    {
+        context.add_message(Message::user(running));
+    }
     if let CompactionNotice::Summarized {
         tokens_before,
         tokens_after,
@@ -435,7 +441,7 @@ pub async fn run_turn(
         // Past 90 % of the window, compact before the request rather than wait
         // for the provider to reject it: summarize, or at worst evict with the
         // task statement and the latest request kept.
-        if context.needs_proactive_compaction() {
+        if context.needs_proactive_compaction(&tools) {
             let target = context.compaction_target();
             compact_context(
                 context,
@@ -452,7 +458,9 @@ pub async fn run_turn(
             )
             .await?;
             // The announcements went with the old history.
-            tool_disclosure.lock_or_recover().forget_announcements();
+            tool_disclosure
+                .lock_or_recover()
+                .forget_announcements(context.raw_messages());
             tool_ctx.agents_md.lock_or_recover().forget_reminders();
         }
 
@@ -503,14 +511,7 @@ pub async fn run_turn(
                         .collect()
                 };
                 if !definitions.is_empty() {
-                    context.add_message(Message {
-                        role: lm_bridge::message::Role::System,
-                        content: Vec::new(),
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                        tools: definitions,
-                        partial: false,
-                    });
+                    context.add_message(Message::declaring_tools(definitions));
                 }
             }
         }
@@ -590,7 +591,9 @@ pub async fn run_turn(
                     cancel,
                 )
                 .await?;
-                tool_disclosure.lock_or_recover().forget_announcements();
+                tool_disclosure
+                    .lock_or_recover()
+                    .forget_announcements(context.raw_messages());
                 tool_ctx.agents_md.lock_or_recover().forget_reminders();
                 continue;
             }
@@ -626,7 +629,9 @@ pub async fn run_turn(
                 cancel,
             )
             .await?;
-            tool_disclosure.lock_or_recover().forget_announcements();
+            tool_disclosure
+                .lock_or_recover()
+                .forget_announcements(context.raw_messages());
             tool_ctx.agents_md.lock_or_recover().forget_reminders();
             continue;
         }
@@ -1213,10 +1218,9 @@ async fn recover_from_overflow(
         }
         OverflowRecovery::DropToolResults => {
             let target = share(budget, 4).min(share(estimate, 6));
-            let dropped = context.compact_to(target, CompactMode::ToolResultsOnly);
+            let dropped = context.drop_tool_results(target);
             tracing::warn!(
-                "context overflow persisted after compaction; dropped {} tool results",
-                dropped.len()
+                "context overflow persisted after compaction; dropped {dropped} tool results"
             );
         }
         OverflowRecovery::Evict => {

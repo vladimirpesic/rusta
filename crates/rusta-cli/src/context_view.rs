@@ -38,8 +38,8 @@ pub fn render(usage: &ContextUsage, model: &str) -> String {
     }
 
     out.push_str(&format!(
-        "\nRusta compacts the conversation at {} tokens, the system prompt included and the tool \
-         table not; it is at {}.",
+        "\nRusta compacts the conversation when a request reaches {} tokens; by the measure it \
+         uses, this one holds {}.",
         thousands(usage.compaction_at),
         thousands(usage.compaction_measure)
     ));
@@ -228,8 +228,8 @@ mod tests {
         );
         assert!(
             text.ends_with(
-                "Rusta compacts the conversation at 943,718 tokens, the system prompt included \
-                 and the tool table not; it is at 31,200."
+                "Rusta compacts the conversation when a request reaches 943,718 tokens; by the \
+                 measure it uses, this one holds 31,200."
             ),
             "{text}"
         );

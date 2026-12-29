@@ -163,6 +163,19 @@ pub struct Message {
 }
 
 impl Message {
+    /// A system message that says nothing and declares `tools`, for a model
+    /// that takes tools on a message ([`Self::tools`]).
+    pub fn declaring_tools(tools: Vec<crate::tool::Tool>) -> Self {
+        Self {
+            role: Role::System,
+            content: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tools,
+            partial: false,
+        }
+    }
+
     pub fn system(text: impl Into<String>) -> Self {
         Self {
             role: Role::System,

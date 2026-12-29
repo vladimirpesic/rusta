@@ -87,9 +87,9 @@ pub struct ContextUsage {
     pub window: u64,
     /// Where compaction starts, on [`Self::compaction_measure`]'s scale.
     pub compaction_at: u64,
-    /// The size compaction is decided on: the system prompt and the
-    /// conversation, without the tool table
-    /// ([`crate::context::ContextMemory::estimate_tokens`]).
+    /// The size compaction is decided on: the whole request, estimated at four
+    /// characters a token
+    /// ([`crate::context::ContextMemory::request_estimate`]).
     pub compaction_measure: u64,
     /// How the model counted the requests it was sent against Rusta's
     /// estimate of them ([`crate::context::ContextMemory::calibrate`]). Every

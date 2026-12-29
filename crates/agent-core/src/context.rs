@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     agent_loop::llm::{CompactionNotice, Llm},
     blob::BlobStore,
-    context_compaction::{self, RecordsWindow},
+    context_compaction::{self, KeptRequests, RecordsWindow},
     context_projector,
     errors::AgentError,
     records::{RecordEvent, RecordedPrompt, Records},
@@ -19,25 +19,32 @@ use crate::{
 
 /// Minimum number of recent messages to preserve during any compaction.
 const MIN_PRESERVED_MESSAGES: usize = 2;
-/// Number of recent messages to keep during emergency compaction.
-const EMERGENCY_PRESERVE_MESSAGES: usize = 4;
-/// Token budget kept for the oldest user messages during proactive compaction.
-const HEAD_USER_TOKEN_BUDGET: u64 = 2_000;
-/// If the user-message pool fits within this budget it is kept whole; otherwise
-/// only the oldest `HEAD_USER_TOKEN_BUDGET` tokens are preserved as a head.
-const USER_POOL_TOKEN_BUDGET: u64 = 20_000;
 /// Tool-result texts longer than this are moved to the blob sidecar.
 const BLOB_THRESHOLD_CHARS: usize = 2_000;
 /// Output cap for a summary request. Generous on purpose: reasoning models
 /// spend part of it thinking before they write, and a summary cut off by the
 /// cap is thrown away.
 const COMPACTION_MAX_OUTPUT_TOKENS: u32 = 32_768;
-/// Share of the window, after the output reserve, the summarizer's input may
-/// fill: the estimate is a heuristic, so it keeps headroom.
-const COMPACTION_INPUT_SAFETY_RATIO: f64 = 0.85;
-/// After the summarizer's own request overflows, its input is cut to these
-/// shares of its size in turn before giving up.
-const COMPACTION_OVERFLOW_SHRINK_RATIOS: [f64; 3] = [0.7, 0.5, 0.35];
+/// What the summarizer's input leaves of the window for its reply, at the most:
+/// a sixteenth of a small window.
+const COMPACTION_OUTPUT_RESERVE: u64 = 16_384;
+/// The share of the rest the summarizer's input may fill once the model's own
+/// count of the conversation is known: all of it but a little, since an input
+/// trimmed at its beginning is no longer the conversation the provider's
+/// prompt cache holds.
+const COMPACTION_INPUT_RATIO: f64 = 0.97;
+/// The same while Rusta's estimate is all there is: it is a heuristic, so it
+/// keeps headroom.
+const COMPACTION_UNCOUNTED_INPUT_RATIO: f64 = 0.85;
+/// Room for the summary, at the most, when deciding whether the latest step
+/// can be kept beside it: an eighth of a small target.
+const COMPACTION_SUMMARY_ROOM: u64 = 4_096;
+/// Compactions in a row without a summary after which none is asked for any
+/// more.
+const MAX_SUMMARY_FAILURES: u32 = 3;
+/// After the summarizer's own request overflows, or its summary does, its input
+/// is cut to these shares of its size in turn before giving up.
+const COMPACTION_SHRINK_RATIOS: [f64; 3] = [0.7, 0.5, 0.35];
 /// Default for [`ContextMemory::set_compaction_max_attempts`]: model requests
 /// one compaction may make, retries and shrinks included.
 pub const DEFAULT_COMPACTION_MAX_ATTEMPTS: u32 = 5;
@@ -112,15 +119,6 @@ impl ContextBudget {
     }
 }
 
-/// What kind of messages may be evicted during compaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompactMode {
-    /// Evict the oldest non-system messages.
-    AllButSystem,
-    /// Evict only tool-result messages.
-    ToolResultsOnly,
-}
-
 /// What a compaction needs besides the history itself.
 pub struct CompactionInputs<'a> {
     /// The model that writes the summary. `None` goes straight to eviction.
@@ -133,6 +131,9 @@ pub struct CompactionInputs<'a> {
     /// `/compact <instruction>`'s focus text for the summarizer; auto
     /// compactions pass `None`.
     pub instruction: Option<String>,
+    /// Whether the user asked for this compaction: it asks for a summary even
+    /// after several could not be had.
+    pub requested: bool,
     pub cancel: &'a CancellationToken,
     /// Where the summary requests are recorded with the session's others.
     pub ledger: Option<&'a crate::usage_ledger::UsageLedger>,
@@ -165,7 +166,17 @@ impl std::error::Error for UndoError {}
 /// Why no summary could be made.
 enum SummaryFailure {
     Cancelled,
+    /// The request itself did not fit the model's window, however much of the
+    /// conversation was left out of it.
+    TooLarge(String),
     Failed(String),
+}
+
+/// A handoff summary a model wrote.
+struct Summary {
+    text: String,
+    /// How many of the oldest messages did not fit the request for it.
+    unread: usize,
 }
 
 /// Holds the conversation history and provides compaction.
@@ -194,6 +205,9 @@ pub struct ContextMemory {
     compacted_through_line: usize,
     /// Model requests one compaction may make.
     compaction_max_attempts: u32,
+    /// Compactions in a row that got no summary: at
+    /// [`MAX_SUMMARY_FAILURES`] the next ones evict without asking for one.
+    summary_failures: u32,
     /// The estimate right after the last compaction. Proactive compaction does
     /// not run again until the context has grown past it.
     last_compacted_tokens: Option<u64>,
@@ -222,6 +236,7 @@ impl ContextMemory {
             prompt_recorded: false,
             compacted_through_line: 0,
             compaction_max_attempts: DEFAULT_COMPACTION_MAX_ATTEMPTS,
+            summary_failures: 0,
             last_compacted_tokens: None,
             token_scale: None,
             cache_watch: crate::cache_watch::CacheWatch::default(),
@@ -283,10 +298,9 @@ impl ContextMemory {
         self.messages.push(message);
     }
 
-    /// The messages as stored, unprojected. Test-only: production reads go
-    /// through [`ContextMemory::build_history`], which merges adjacent user
+    /// The messages as stored, unprojected: a request carries them as
+    /// [`ContextMemory::build_history`] gives them, which merges adjacent user
     /// messages (reminders fold into their neighbour) and drops vacuous ones.
-    #[cfg(test)]
     pub(crate) fn raw_messages(&self) -> &[Message] {
         &self.messages
     }
@@ -471,8 +485,7 @@ impl ContextMemory {
             self.messages = context_compaction::apply_compaction(
                 &self.messages,
                 &message.text_content(),
-                context_compaction::COMPACT_USER_MESSAGE_MAX_TOKENS,
-                context_compaction::COMPACT_USER_MESSAGE_HEAD_TOKENS,
+                KeptRequests::for_target(self.compaction_target()),
             );
         } else {
             self.messages.push(message);
@@ -546,7 +559,10 @@ impl ContextMemory {
     /// (orphan tool results dropped, missing results synthesized).
     #[must_use]
     pub fn build_history(&self) -> Vec<Message> {
-        self.project_with_options(&context_projector::ProjectOptions::standard())
+        self.project(
+            &self.messages,
+            &context_projector::ProjectOptions::standard(),
+        )
     }
 
     /// A snapshot of this conversation for a forked sub-agent to inherit.
@@ -578,12 +594,17 @@ impl ContextMemory {
     /// provider tool-exchange / message-structure errors.
     #[must_use]
     pub fn build_repaired_history(&self) -> Vec<Message> {
-        self.project_with_options(&context_projector::ProjectOptions::strict())
+        self.project(&self.messages, &context_projector::ProjectOptions::strict())
     }
 
-    fn project_with_options(&self, options: &context_projector::ProjectOptions) -> Vec<Message> {
-        let expanded: Vec<Message> = self
-            .messages
+    /// The system prompt and `messages`, some of this conversation's, as a
+    /// request carries them.
+    fn project(
+        &self,
+        messages: &[Message],
+        options: &context_projector::ProjectOptions,
+    ) -> Vec<Message> {
+        let expanded: Vec<Message> = messages
             .iter()
             .map(|m| self.expand_message_blobs(m))
             .collect();
@@ -668,10 +689,11 @@ impl ContextMemory {
     }
 
     /// Forget what the replies of the model taught ([`Self::calibrate`],
-    /// [`Self::observe_cache`]): another model counts tokens its own way and
-    /// keeps its own cache.
+    /// [`Self::observe_cache`]) and that it wrote no summary: another model
+    /// counts tokens its own way, keeps its own cache, and may write one.
     pub fn forget_model(&mut self) {
         self.token_scale = None;
+        self.summary_failures = 0;
         self.cache_watch.reset();
     }
 
@@ -704,6 +726,18 @@ impl ContextMemory {
     pub fn as_counted(&self, estimate: u64) -> u64 {
         self.token_scale
             .map_or(estimate, |scale| (estimate as f64 * scale).round() as u64)
+    }
+
+    /// `counted`, in tokens as the model counts them, in Rusta's estimated ones:
+    /// the reverse of [`Self::as_counted`].
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn as_estimated(&self, counted: u64) -> u64 {
+        self.token_scale
+            .map_or(counted, |scale| (counted as f64 / scale) as u64)
     }
 
     /// Rusta's estimate of a request carrying this conversation and the tool
@@ -743,87 +777,44 @@ impl ContextMemory {
         self.estimate_tokens() > self.budget.max_tokens()
     }
 
-    /// Whether the estimated token count exceeds the proactive compaction threshold.
-    #[must_use]
-    pub fn should_compact_proactively(&self) -> bool {
-        self.estimate_tokens() > self.budget.proactive_threshold
-    }
-
-    /// Whether a proactive compaction should run now: the context is past the
-    /// proactive threshold, and it has grown since the last compaction.
+    /// Whether a proactive compaction should run before a request that offers
+    /// `tools`: the request is past the proactive threshold, and the
+    /// conversation has grown since the last compaction.
     ///
     /// A compaction that could not bring the context under the threshold (the
     /// messages it must keep are that large) is not retried on every step:
     /// the next attempt waits until the context has grown by another 5 % of
     /// the window.
     #[must_use]
-    pub fn needs_proactive_compaction(&self) -> bool {
-        let tokens = self.estimate_tokens();
-        if tokens <= self.budget.proactive_threshold {
+    pub fn needs_proactive_compaction(&self, tools: &[Tool]) -> bool {
+        let conversation = self.estimate_tokens();
+        let request = self.as_counted(self.request_estimate(tools));
+        if request <= self.budget.proactive_threshold {
             return false;
         }
+        let table = request.saturating_sub(conversation);
         match self.last_compacted_tokens {
-            Some(after) if after >= self.budget.proactive_threshold => {
-                tokens >= after.saturating_add(self.budget.max_tokens / 20)
+            Some(after) if after.saturating_add(table) > self.budget.proactive_threshold => {
+                conversation >= after.saturating_add(self.budget.max_tokens / 20)
             }
             _ => true,
         }
     }
 
-    /// Compact to the given token target using the chosen mode.
-    ///
-    /// Returns the messages that were removed so the caller can summarize them.
-    /// Assistant tool-call messages are evicted together with their following
-    /// tool results to keep the tool exchange intact.
-    pub fn compact_to(&mut self, target_tokens: u64, mode: CompactMode) -> Vec<Message> {
-        let mut evicted = Vec::new();
-        let head_user_budget_chars = HEAD_USER_TOKEN_BUDGET.saturating_mul(4) as usize;
-        let user_pool_budget_chars = USER_POOL_TOKEN_BUDGET.saturating_mul(4) as usize;
-        let total_user_chars: usize = self
-            .messages
-            .iter()
-            .filter(|m| m.role == Role::User)
-            .map(|m| m.text_content().len())
-            .sum();
-        let split_user_messages = total_user_chars > user_pool_budget_chars;
-        let mut preserved_user_head_chars = 0usize;
-
+    /// Drop the oldest tool results until the estimate is at most
+    /// `target_tokens`, and return how many went. The calls stay, and a
+    /// request says of each that its result is missing.
+    pub fn drop_tool_results(&mut self, target_tokens: u64) -> usize {
+        let mut dropped = 0;
         while self.messages.len() > MIN_PRESERVED_MESSAGES && self.estimate_tokens() > target_tokens
         {
-            let candidate = match mode {
-                CompactMode::AllButSystem => self.messages.iter().position(|m| {
-                    if split_user_messages
-                        && m.role == Role::User
-                        && preserved_user_head_chars < head_user_budget_chars
-                    {
-                        preserved_user_head_chars += m.text_content().len();
-                        false
-                    } else {
-                        m.role != Role::System
-                    }
-                }),
-                CompactMode::ToolResultsOnly => {
-                    self.messages.iter().position(|m| m.role == Role::Tool)
-                }
+            let Some(oldest) = self.messages.iter().position(|m| m.role == Role::Tool) else {
+                break;
             };
-
-            let idx = match candidate {
-                Some(idx) => idx,
-                None => break,
-            };
-
-            evicted.extend(self.evict_block_at(idx));
+            self.messages.remove(oldest);
+            dropped += 1;
         }
-
-        evicted
-    }
-
-    /// Remove the message at `idx`. If it is an assistant tool-call message,
-    /// also remove the contiguous tool-result messages that follow it so the
-    /// tool exchange is not split.
-    fn evict_block_at(&mut self, idx: usize) -> Vec<Message> {
-        let end = self.block_end(idx);
-        self.messages.drain(idx..end).collect()
+        dropped
     }
 
     /// One past the last message of the block starting at `idx`: an assistant
@@ -840,26 +831,26 @@ impl ContextMemory {
         }
     }
 
-    /// Emergency compaction used after the provider reports a context-overflow error.
-    ///
-    /// Keeps only the most recent messages to maximize the chance the next request fits.
-    pub fn compact_emergency(&mut self) {
-        let keep = self.messages.len().min(EMERGENCY_PRESERVE_MESSAGES);
-        let drain = self.messages.len().saturating_sub(keep);
-        self.messages.drain(0..drain);
-    }
-
     /// Compact the context: replace it with a model-written handoff summary,
     /// or — when no summary can be had — evict the oldest messages down to
-    /// `evict_target` tokens.
+    /// `target` tokens, which the kept parts of a summarized context are
+    /// measured by as well.
     ///
-    /// The summary path keeps the user's own messages (oldest and newest, within
-    /// a budget), then the summary — with the live todo list and a pointer into
-    /// the records file appended — then an anchor telling the model to resume
-    /// the latest request. The summarizer sees the real conversation, trimmed
-    /// from the oldest end to fit the window, and gets up to
+    /// The summary path keeps the user's own messages (the first and the
+    /// latest request, and what fits of those in between), then the summary —
+    /// with the live todo list and a pointer into the records file appended —
+    /// then the latest step as it was, when there is room for it, and an
+    /// anchor telling the model to go on with the work
+    /// ([`context_compaction::apply_compaction`]). The summarizer sees the
+    /// conversation up to the step that is kept, exactly as the provider was
+    /// last sent it, so that its prompt cache serves the request; only a
+    /// conversation that does not fit the window is trimmed, from the oldest
+    /// end. It gets up to
     /// [`set_compaction_max_attempts`](Self::set_compaction_max_attempts)
-    /// requests in all.
+    /// requests in all. After [`MAX_SUMMARY_FAILURES`] compactions in a row
+    /// without a summary, or one whose request could not be made to fit, no
+    /// further summary is asked for until a requested compaction gets one or
+    /// the model changes.
     ///
     /// The eviction path never removes the first or the latest user message,
     /// and leaves a note saying how many messages went and where they can
@@ -869,7 +860,7 @@ impl ContextMemory {
     pub async fn compact(
         &mut self,
         inputs: CompactionInputs<'_>,
-        evict_target: u64,
+        target: u64,
     ) -> Result<CompactionNotice, AgentError> {
         let tokens_before = self.estimate_tokens();
         if self.messages.is_empty() {
@@ -880,41 +871,44 @@ impl ContextMemory {
         // Everything the summary replaces must be on disk before the pointer
         // to it is written.
         self.persist().await?;
-        let window = self.records_window().await;
 
+        let kept = self.kept_step(target);
         let summary = match inputs.llm {
-            Some(llm) => self.request_summary(llm, &inputs).await,
+            Some(_) if !inputs.requested && self.summary_failures >= MAX_SUMMARY_FAILURES => {
+                Err(SummaryFailure::Failed(
+                    "earlier ones could not be had either; /compact or another model tries again"
+                        .to_string(),
+                ))
+            }
+            Some(llm) => {
+                let summary = self.request_summary(llm, &inputs, kept).await;
+                match &summary {
+                    Ok(_) => self.summary_failures = 0,
+                    Err(SummaryFailure::Failed(_)) => self.summary_failures += 1,
+                    Err(SummaryFailure::TooLarge(_)) => {
+                        self.summary_failures = MAX_SUMMARY_FAILURES;
+                    }
+                    Err(SummaryFailure::Cancelled) => {}
+                }
+                summary
+            }
             None => Err(SummaryFailure::Failed("no model is attached".to_string())),
         };
         match summary {
             Ok(summary) => {
-                let mut text = context_compaction::build_compaction_summary_text(&summary);
-                if let Some(todo) = inputs.todo.as_deref().filter(|t| !t.trim().is_empty()) {
-                    text.push_str("\n\n## TODO list\n");
-                    text.push_str(todo.trim_end());
-                }
-                if let Some(window) = &window {
-                    text.push_str("\n\n");
-                    text.push_str(&context_compaction::build_records_pointer(window));
-                    self.compacted_through_line = window.last_line;
-                }
+                let text = self
+                    .summary_message(&summary, kept, inputs.todo.as_deref())
+                    .await;
                 self.messages = context_compaction::apply_compaction(
                     &self.messages,
                     &text,
-                    context_compaction::COMPACT_USER_MESSAGE_MAX_TOKENS,
-                    context_compaction::COMPACT_USER_MESSAGE_HEAD_TOKENS,
+                    KeptRequests::for_target(self.as_estimated(target)),
                 );
                 if self.records.is_some() {
                     // Only the summary is recorded: replaying it regenerates
                     // the rest of the compacted shape.
                     self.unwritten
                         .push(RecordEvent::Message(Message::user(text)));
-                }
-                // Kept user messages can be large enough, in a small window,
-                // to leave the context past the threshold; trimming them now
-                // spares the next step another summary.
-                if self.estimate_tokens() > self.budget.proactive_threshold {
-                    self.evict_protected(evict_target);
                 }
                 let tokens_after = self.estimate_tokens();
                 self.last_compacted_tokens = Some(tokens_after);
@@ -924,11 +918,66 @@ impl ContextMemory {
                 })
             }
             Err(SummaryFailure::Cancelled) => Err(AgentError::Interrupted),
-            Err(SummaryFailure::Failed(reason)) => {
+            Err(SummaryFailure::TooLarge(reason) | SummaryFailure::Failed(reason)) => {
                 tracing::warn!("compaction could not summarize ({reason}); evicting instead");
-                Ok(self.evict_with_notice(evict_target, reason))
+                Ok(self.evict_with_notice(target, reason))
             }
         }
+    }
+
+    /// Where the latest step begins, when a compaction down to `target` tokens
+    /// has room for it and what follows it beside the summary and the user's
+    /// requests.
+    fn kept_step(&self, target: u64) -> Option<usize> {
+        let target = self.as_estimated(target);
+        let start = context_compaction::latest_step(&self.messages)?;
+        let (before, step) = self.messages.split_at(start);
+        let cost = |message: &Message| {
+            context_compaction::estimate_tokens_for_message(&self.expand_message_blobs(message))
+        };
+        let KeptRequests { each, others } = KeptRequests::for_target(target);
+        let requests: u64 = before
+            .iter()
+            .filter(|m| context_compaction::is_real_user_input(m))
+            .map(|m| cost(m).min(each))
+            .fold(0, u64::saturating_add)
+            .min(2 * each + others);
+        let needed = context_compaction::estimate_tokens(&self.system_prompt)
+            + COMPACTION_SUMMARY_ROOM.min(target / 8)
+            + requests
+            + context_compaction::carried_definitions(before, step).map_or(0, |m| cost(&m))
+            + step.iter().map(cost).sum::<u64>();
+        (needed <= target).then_some(start)
+    }
+
+    /// The message a compaction puts in place of what `summary` tells: the
+    /// summary, what it leaves out, the live todo list, and where the replaced
+    /// messages can still be read. `kept` is where the step that is kept
+    /// begins ([`Self::kept_step`]).
+    async fn summary_message(
+        &mut self,
+        summary: &Summary,
+        kept: Option<usize>,
+        todo: Option<&str>,
+    ) -> String {
+        let mut sections = vec![context_compaction::build_compaction_summary_text(
+            &summary.text,
+        )];
+        if summary.unread > 0 {
+            sections.push(context_compaction::build_unread_note(summary.unread));
+        }
+        if kept.is_some() {
+            sections.push(context_compaction::KEPT_STEP_NOTE.to_string());
+        }
+        if let Some(todo) = todo.filter(|t| !t.trim().is_empty()) {
+            sections.push(format!("## TODO list\n{}", todo.trim_end()));
+        }
+        let kept = kept.map_or(0, |start| self.messages.len() - start);
+        if let Some(window) = self.records_window(kept).await {
+            sections.push(context_compaction::build_records_pointer(&window));
+            self.compacted_through_line = window.last_line;
+        }
+        sections.join("\n\n")
     }
 
     /// Evicts down to `target_tokens` ([`evict_protected`](Self::evict_protected))
@@ -966,13 +1015,18 @@ impl ContextMemory {
         self.budget.block_threshold()
     }
 
-    /// Asks `llm` for a handoff summary of the history.
+    /// Asks `llm` for a handoff summary of the history before `kept`, or of
+    /// all of it.
     async fn request_summary(
         &self,
         llm: &dyn Llm,
         inputs: &CompactionInputs<'_>,
-    ) -> Result<String, SummaryFailure> {
-        let mut history = self.build_history();
+        kept: Option<usize>,
+    ) -> Result<Summary, SummaryFailure> {
+        let mut history = self.project(
+            &self.messages[..kept.unwrap_or(self.messages.len())],
+            &context_projector::ProjectOptions::standard(),
+        );
         let system = history.remove(0);
         if history.is_empty() {
             return Err(SummaryFailure::Failed(
@@ -988,8 +1042,6 @@ impl ContextMemory {
 
         // Fit the summarizer's input to the window up front:
         // an overrun costs a request and says nothing about how much to cut.
-        let window = self.budget.max_tokens();
-        let reserve = u64::from(COMPACTION_MAX_OUTPUT_TOKENS).min(window / 8);
         let overhead = context_compaction::estimate_tokens_for_message(&system)
             + context_compaction::estimate_tokens_for_message(&instruction)
             + inputs
@@ -997,23 +1049,25 @@ impl ContextMemory {
                 .iter()
                 .map(context_compaction::estimate_tool_tokens)
                 .sum::<u64>();
-        // The budget is in the model's tokens and the estimates in Rusta's:
-        // it is brought onto their scale.
-        let scale = self.token_scale.unwrap_or(1.0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let budget = ((window.saturating_sub(reserve)) as f64 * COMPACTION_INPUT_SAFETY_RATIO
-            / scale) as u64;
-        let budget = budget.saturating_sub(overhead);
+        let budget = self.summary_input_budget().saturating_sub(overhead);
+        let whole = history.len();
         let mut messages = if budget > 0 && estimate_messages(&history) > budget {
-            let kept = keep_recent_within(&history, budget);
-            if kept.is_empty() { history } else { kept }
+            let recent = keep_recent_within(&history, budget);
+            if recent.is_empty() { history } else { recent }
         } else {
             history
         };
 
         let max_attempts = self.compaction_max_attempts;
         let mut attempts = 0u32;
-        let mut overflow_shrinks = 0usize;
+        let mut shrinks = COMPACTION_SHRINK_RATIOS.iter();
+        // Less of the conversation, from its end; `None` when there is no less.
+        let mut shrink = |messages: &[Message]| -> Option<Vec<Message>> {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let target = (estimate_messages(messages) as f64 * shrinks.next()?) as u64;
+            let recent = keep_recent_within(messages, target);
+            (!recent.is_empty()).then_some(recent)
+        };
         let mut transient_retries = 0u32;
         // The reply that called tools and what it was told, once there was one.
         let mut correction = Vec::new();
@@ -1036,7 +1090,7 @@ impl ContextMemory {
                     inputs.cancel,
                 )
                 .await;
-            match result {
+            let retry_after = match result {
                 Ok(step) => {
                     if let Some(ledger) = inputs.ledger {
                         ledger.record(llm.model_name(), &step.usage);
@@ -1052,73 +1106,78 @@ impl ContextMemory {
                         correction = context_compaction::reject_tool_calls(step.message);
                         continue;
                     }
-                    let text = step.message.text_content().trim().to_string();
-                    let cut_off = step.finish_reason == Some(FinishReason::Length);
-                    if !text.is_empty() && !cut_off {
-                        return Ok(text);
+                    if step.finish_reason == Some(FinishReason::Length) {
+                        // Less to summarize makes a shorter summary.
+                        let less = shrink(&messages).filter(|_| !exhausted);
+                        let Some(less) = less else {
+                            return Err(SummaryFailure::Failed(format!(
+                                "the summary was cut off by the output limit ({attempts} attempts)"
+                            )));
+                        };
+                        messages = less;
+                        correction.clear();
+                        continue;
                     }
-                    let why = if cut_off {
-                        "the summary was cut off by the output limit"
-                    } else {
-                        "the summary came back empty"
-                    };
-                    if exhausted || messages.len() <= 1 {
+                    let text = step.message.text_content().trim().to_string();
+                    if !text.is_empty() {
+                        return Ok(Summary {
+                            text,
+                            unread: whole - messages.len(),
+                        });
+                    }
+                    if exhausted {
                         return Err(SummaryFailure::Failed(format!(
-                            "{why} ({attempts} attempts)"
+                            "the summary came back empty ({attempts} attempts)"
                         )));
                     }
-                    // Less to summarize makes a shorter summary.
-                    messages = drop_oldest_message_and_leading_tool_results(messages);
+                    None
                 }
                 Err(LlmError::Cancelled) => return Err(SummaryFailure::Cancelled),
-                Err(
-                    e @ LlmError::ApiEmptyResponse {
-                        filtered: false, ..
-                    },
-                ) => {
-                    if exhausted || messages.len() <= 1 {
-                        return Err(SummaryFailure::Failed(e.to_string()));
-                    }
-                    messages = drop_oldest_message_and_leading_tool_results(messages);
-                }
                 Err(e) if e.is_context_overflow() => {
-                    overflow_shrinks += 1;
-                    if exhausted
-                        || overflow_shrinks > COMPACTION_OVERFLOW_SHRINK_RATIOS.len()
-                        || messages.len() <= 1
-                    {
-                        return Err(SummaryFailure::Failed(e.to_string()));
-                    }
-                    let ratio = COMPACTION_OVERFLOW_SHRINK_RATIOS[overflow_shrinks - 1];
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let target = (estimate_messages(&messages) as f64 * ratio) as u64;
-                    messages = keep_recent_within(&messages, target);
-                    if messages.is_empty() {
-                        return Err(SummaryFailure::Failed(e.to_string()));
-                    }
+                    let less = shrink(&messages).filter(|_| !exhausted);
+                    let Some(less) = less else {
+                        return Err(SummaryFailure::TooLarge(e.to_string()));
+                    };
+                    messages = less;
+                    correction.clear();
+                    continue;
                 }
                 Err(e) if !exhausted && !e.is_fatal() && llm.is_retryable_error(&e) => {
-                    transient_retries += 1;
-                    let delay = Duration::from_secs_f64(crate::agent_loop::retry::chosen_delay(
-                        transient_retries,
-                        e.retry_after(),
-                    ));
-                    tokio::select! {
-                        () = tokio::time::sleep(delay) => {}
-                        () = inputs.cancel.cancelled() => return Err(SummaryFailure::Cancelled),
-                    }
+                    e.retry_after()
                 }
                 Err(e) => return Err(SummaryFailure::Failed(e.to_string())),
+            };
+            transient_retries += 1;
+            let delay = Duration::from_secs_f64(crate::agent_loop::retry::chosen_delay(
+                transient_retries,
+                retry_after,
+            ));
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = inputs.cancel.cancelled() => return Err(SummaryFailure::Cancelled),
             }
         }
     }
 
+    /// The most tokens, by Rusta's estimate, a request for a summary may hold.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn summary_input_budget(&self) -> u64 {
+        let window = self.budget.max_tokens();
+        let room = window.saturating_sub(COMPACTION_OUTPUT_RESERVE.min(window / 16));
+        let ratio = if self.token_scale.is_some() {
+            COMPACTION_INPUT_RATIO
+        } else {
+            COMPACTION_UNCOUNTED_INPUT_RATIO
+        };
+        self.as_estimated((room as f64 * ratio) as u64)
+    }
+
     /// The records-file lines a compaction starting now replaces, when this
-    /// session keeps records.
-    async fn records_window(&self) -> Option<RecordsWindow> {
+    /// session keeps records: all but those of the last `kept` messages.
+    async fn records_window(&self, kept: usize) -> Option<RecordsWindow> {
         let records = self.records.as_ref()?;
         let path = records.path();
-        let last_line = count_lines(path).await?;
+        let last_line = count_lines(path).await?.saturating_sub(kept);
         // The current conversation's lines: one before it is not summarized.
         let begins_after = usize::try_from(records.conversation_line()).unwrap_or(usize::MAX);
         let first_line = self.compacted_through_line.max(begins_after) + 1;
@@ -1442,21 +1501,6 @@ async fn count_lines(path: &Path) -> Option<usize> {
     Some(lines)
 }
 
-/// Drop the oldest message from `messages`, then drop any leading tool-result
-/// messages that would become orphans. This keeps the remaining history valid
-/// for the provider even when the assistant tool-call that produced them was
-/// removed.
-fn drop_oldest_message_and_leading_tool_results(mut messages: Vec<Message>) -> Vec<Message> {
-    if messages.len() <= 1 {
-        return messages;
-    }
-    messages.remove(0);
-    while !messages.is_empty() && messages[0].role == Role::Tool {
-        messages.remove(0);
-    }
-    messages
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1508,9 +1552,29 @@ mod tests {
     fn compaction_starts_where_the_model_counts_the_window_full() {
         let mut ctx = ContextMemory::new("system", 10_000);
         ctx.add_user_message("x".repeat(32_000));
-        assert!(!ctx.needs_proactive_compaction());
+        assert!(!ctx.needs_proactive_compaction(&[]));
         ctx.calibrate(8_000, 10_000);
-        assert!(ctx.needs_proactive_compaction());
+        assert!(ctx.needs_proactive_compaction(&[]));
+    }
+
+    /// The tool table takes its part of the window, so it counts towards the
+    /// trigger; and what a compaction cannot free does not bring the next one
+    /// on at once.
+    #[test]
+    fn compaction_starts_where_the_whole_request_fills_the_window() {
+        let mut ctx = ContextMemory::new("system", 10_000);
+        ctx.add_user_message("x".repeat(32_000));
+        let tools = [Tool::new(
+            "search",
+            "x".repeat(6_000),
+            serde_json::json!({}),
+        )];
+        assert!(!ctx.needs_proactive_compaction(&[]));
+        assert!(ctx.needs_proactive_compaction(&tools));
+        ctx.last_compacted_tokens = Some(ctx.estimate_tokens());
+        assert!(!ctx.needs_proactive_compaction(&tools));
+        ctx.add_user_message("y".repeat(2_000));
+        assert!(ctx.needs_proactive_compaction(&tools));
     }
 
     /// The tool table is part of what a reply counts, so the estimate it is
@@ -1698,6 +1762,7 @@ mod tests {
             tools,
             todo: todo.map(str::to_string),
             instruction: None,
+            requested: false,
             cancel,
             ledger: None,
         }
@@ -1763,12 +1828,13 @@ mod tests {
         );
     }
 
-    /// Proactive compaction keeps the first and the latest user message,
-    /// writes the summary, and ends with the continuation anchor.
+    /// Proactive compaction keeps the first and the latest user message and
+    /// the latest step, writes the summary, and ends with the continuation
+    /// anchor.
     #[tokio::test]
     async fn proactive_compaction_summarizes_and_anchors() {
         let mut ctx = crowded_context();
-        assert!(ctx.needs_proactive_compaction());
+        assert!(ctx.needs_proactive_compaction(&[]));
         let llm = ScriptedSummarizer::answering("Ported the lexer; tests remain.");
         let tools = [Tool::new("bash", "Run a command", serde_json::json!({}))];
         let cancel = CancellationToken::new();
@@ -1791,12 +1857,15 @@ mod tests {
         assert!(texts[2].starts_with(context_compaction::COMPACTION_SUMMARY_PREFIX));
         assert!(texts[2].contains("Ported the lexer; tests remain."));
         assert!(texts[2].contains("## TODO list\n[ ] 1: write tests"));
-        assert_eq!(texts[3], context_compaction::COMPACTION_CONTINUATION_TEXT);
-        assert_eq!(texts.len(), 4);
-        assert!(!ctx.needs_proactive_compaction());
+        assert!(texts[2].contains(context_compaction::KEPT_STEP_NOTE));
+        assert_eq!(ctx.messages[3].tool_calls[0].id, "last");
+        assert_eq!(texts[4], "ok");
+        assert_eq!(texts[5], context_compaction::COMPACTION_CONTINUATION_TEXT);
+        assert_eq!(texts.len(), 6);
+        assert!(!ctx.needs_proactive_compaction(&[]));
 
-        // The summarizer saw the real conversation, the conversation's tools,
-        // and the handoff instruction last.
+        // The summarizer saw the real conversation but for the step that is
+        // kept, the conversation's tools, and the handoff instruction last.
         let (request, request_tools) = &llm.requests()[0];
         assert_eq!(request[0].role, Role::System);
         assert!(request.iter().any(|m| m.role == Role::Tool));
@@ -1808,6 +1877,10 @@ mod tests {
                 .starts_with("You are about to run out of context.")
         );
         assert_eq!(request_tools, &tools);
+        assert_eq!(
+            request[request.len() - 2].text_content(),
+            "now also add tests"
+        );
     }
 
     /// When no summary can be had, the oldest messages go — but never the
@@ -1969,9 +2042,10 @@ mod tests {
         assert!(requests[1].0.len() < requests[0].0.len());
     }
 
-    /// Empty and cut-off summaries are retried on less history; the attempt
-    /// budget bounds the whole compaction.
-    #[tokio::test]
+    /// An empty summary is asked for again as it was, and one cut off by the
+    /// output limit on less history; the attempt budget bounds the whole
+    /// compaction.
+    #[tokio::test(start_paused = true)]
     async fn empty_and_cut_off_summaries_are_retried_within_the_budget() {
         let mut ctx = crowded_context();
         let llm = ScriptedSummarizer::new(vec![
@@ -1992,6 +2066,9 @@ mod tests {
             "{notice:?}"
         );
         assert!(texts(&ctx).iter().any(|t| t.contains("a real summary")));
+        let requests = llm.requests();
+        assert_eq!(requests[1].0, requests[0].0);
+        assert!(requests[2].0.len() < requests[1].0.len());
 
         let mut ctx = crowded_context();
         ctx.set_compaction_max_attempts(2);
@@ -2012,6 +2089,102 @@ mod tests {
             "{notice:?}"
         );
         assert_eq!(llm.requests().len(), 2);
+    }
+
+    /// Once three compactions in a row got no summary, the next ones evict
+    /// without asking for one, until one the user requests gets it or another
+    /// model is attached.
+    #[tokio::test]
+    async fn summaries_pause_after_repeated_failures() {
+        let cancel = CancellationToken::new();
+        let refused = || Err(LlmError::Config("no such model".into()));
+        let written = || Ok(text_step("summary", FinishReason::Stop));
+        let llm = ScriptedSummarizer::new(vec![
+            refused(),
+            refused(),
+            refused(),
+            written(),
+            written(),
+            Err(LlmError::ApiContextOverflow),
+            Err(LlmError::ApiContextOverflow),
+            Err(LlmError::ApiContextOverflow),
+            Err(LlmError::ApiContextOverflow),
+            written(),
+        ]);
+        let mut ctx = crowded_context();
+        let full = ctx.messages.clone();
+        let mut compact = async |requested: bool, forget: bool| {
+            ctx.messages.clone_from(&full);
+            if forget {
+                ctx.forget_model();
+            }
+            let mut inputs = inputs(Some(&llm), &[], None, &cancel);
+            inputs.requested = requested;
+            let target = ctx.budget.block_threshold();
+            let notice = ctx.compact(inputs, target).await.unwrap();
+            let summarized = matches!(notice, CompactionNotice::Summarized { .. });
+            (summarized, llm.requests().len())
+        };
+        assert_eq!(compact(false, false).await, (false, 1));
+        assert_eq!(compact(false, false).await, (false, 2));
+        assert_eq!(compact(false, false).await, (false, 3));
+        assert_eq!(compact(false, false).await, (false, 3), "paused");
+        assert_eq!(compact(true, false).await, (true, 4));
+        assert_eq!(compact(false, false).await, (true, 5), "asked for again");
+        // One that cannot be made to fit will not fit next time either.
+        assert_eq!(compact(false, false).await, (false, 9));
+        assert_eq!(compact(false, false).await, (false, 9), "paused");
+        assert_eq!(compact(false, true).await, (true, 10), "another model");
+    }
+
+    /// A step too large to stand beside the summary is summarized with the
+    /// rest of the conversation.
+    #[tokio::test]
+    async fn a_step_without_room_is_summarized() {
+        let mut ctx = crowded_context();
+        ctx.messages.pop();
+        ctx.add_message(Message::tool_result("last", "log line\n".repeat(900)));
+        let llm = ScriptedSummarizer::answering("summary");
+        let cancel = CancellationToken::new();
+        ctx.compact(
+            inputs(Some(&llm), &[], None, &cancel),
+            ctx.budget.block_threshold(),
+        )
+        .await
+        .unwrap();
+        assert!(ctx.messages.iter().all(|m| m.role == Role::User));
+        assert!(!texts(&ctx)[2].contains(context_compaction::KEPT_STEP_NOTE));
+    }
+
+    /// The summarizer is asked right after the conversation as the provider
+    /// last had it, so that its prompt cache serves the request: nothing is
+    /// trimmed from a conversation that fits the window by the model's count.
+    #[tokio::test]
+    async fn the_summary_request_continues_the_cached_conversation() {
+        let mut ctx = ContextMemory::new("system", 100_000);
+        ctx.add_user_message("the task");
+        for i in 0..45 {
+            let id = format!("tc{i}");
+            ctx.add_message(Message::assistant_tool_calls(vec![ToolCall::new(
+                &id, "bash",
+            )]));
+            ctx.add_message(Message::tool_result(&id, "x".repeat(8_000)));
+        }
+        let last_request = {
+            let mut before_step = ctx.build_history();
+            before_step.truncate(before_step.len() - 2);
+            before_step
+        };
+        ctx.calibrate(90_000, 90_000);
+        assert!(ctx.needs_proactive_compaction(&[]));
+        let llm = ScriptedSummarizer::answering("summary");
+        let cancel = CancellationToken::new();
+        let target = ctx.compaction_target();
+        ctx.compact(inputs(Some(&llm), &[], None, &cancel), target)
+            .await
+            .unwrap();
+        let (request, _) = &llm.requests()[0];
+        assert_eq!(&request[..request.len() - 1], last_request.as_slice());
     }
 
     /// A transient failure is retried after a backoff.
@@ -2059,13 +2232,22 @@ mod tests {
         let (request, _) = &llm.requests()[0];
         let tokens = estimate_messages(request);
         assert!(tokens < 8_000, "{tokens}");
-        // The newest exchanges are the ones kept, and trimming never leaves a
-        // tool result without its call.
+        // The newest exchanges are the ones kept, up to the step the context
+        // itself keeps, and trimming never leaves a tool result without its
+        // call.
         assert_eq!(
             request[request.len() - 2].tool_call_id.as_deref(),
-            Some("tc19")
+            Some("tc18")
         );
         assert_ne!(request[1].role, Role::Tool);
+        assert_eq!(ctx.messages[2].tool_calls[0].id, "tc19");
+        // What the summary could not be told, it says.
+        let unread = 1 + 2 * 19 - (request.len() - 2);
+        let summary = ctx.messages[1].text_content();
+        assert!(
+            summary.contains(&format!("The {unread} oldest messages did not fit")),
+            "{summary}"
+        );
     }
 
     /// With records, the summary points back into them and is itself recorded;
@@ -2092,7 +2274,7 @@ mod tests {
         let summary = texts(&ctx)[2].clone();
         assert!(summary.contains(&path.display().to_string()), "{summary}");
         assert!(
-            summary.contains(&format!("lines 1–{before_lines}")),
+            summary.contains(&format!("lines 1–{}", before_lines - 2)),
             "{summary}"
         );
 
@@ -2125,88 +2307,21 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_to_evicts_whole_tool_exchange_block() {
-        let mut ctx = ContextMemory::new("system", 1000);
-        ctx.add_user_message("first user");
-        ctx.add_message(Message::assistant_tool_calls(vec![ToolCall::new(
-            "tc1", "bash",
-        )]));
-        ctx.add_message(Message::tool_result("tc1", "output"));
-        ctx.add_user_message("second user");
-
-        // Force compaction down to a single message; the oldest tool-call block
-        // must be removed as a unit so the remaining history stays valid.
-        let evicted = ctx.compact_to(1, CompactMode::AllButSystem);
-
-        assert_eq!(ctx.messages.len(), 1);
-        assert_eq!(ctx.messages[0].text_content(), "second user");
-        assert_eq!(evicted.len(), 3);
-        assert!(evicted.iter().any(|m| m.role == Role::Assistant));
-        assert!(evicted.iter().any(|m| m.role == Role::Tool));
-    }
-
-    #[test]
-    fn test_compact_emergency_keeps_recent_messages() {
-        let mut ctx = ContextMemory::new("system", 1000);
-        for i in 0..20 {
-            ctx.add_user_message(format!("message {i}"));
-        }
-        ctx.compact_emergency();
-        assert_eq!(ctx.messages.len(), EMERGENCY_PRESERVE_MESSAGES);
-        assert_eq!(ctx.messages.last().unwrap().text_content(), "message 19");
-    }
-
-    #[test]
     fn test_small_contexts_need_no_compaction() {
         let mut ctx = ContextMemory::new("system", 1000);
         ctx.add_user_message("hi");
-        assert!(!ctx.should_compact_proactively());
-        assert!(!ctx.needs_proactive_compaction());
+        assert!(!ctx.needs_proactive_compaction(&[]));
     }
 
     #[test]
-    fn test_compact_to_evicts_and_returns_messages() {
-        let mut ctx = ContextMemory::new("system", 1000);
-        for i in 0..5 {
-            ctx.add_user_message(format!("message {i}"));
-        }
-        let evicted = ctx.compact_to(0, CompactMode::AllButSystem);
-        assert_eq!(evicted.len(), 3); // 5 - MIN_PRESERVED_MESSAGES
-        assert_eq!(ctx.messages.len(), MIN_PRESERVED_MESSAGES);
-    }
-
-    #[test]
-    fn test_compact_to_preserves_head_user_messages_when_pool_is_large() {
-        let mut ctx = ContextMemory::new("system", 1_000_000);
-        // Create a user-message pool larger than the 20k-token threshold.
-        for _ in 0..300 {
-            ctx.add_user_message("x".repeat(300));
-        }
-        // Add a final assistant message so there is something recent to keep.
-        ctx.add_assistant_text("latest");
-        let before = ctx.messages.len();
-        let evicted = ctx.compact_to(0, CompactMode::AllButSystem);
-        assert!(!evicted.is_empty());
-        // The oldest user messages should still be present (head preservation).
-        assert!(
-            ctx.messages
-                .iter()
-                .any(|m| { m.role == Role::User && m.text_content().len() >= 300 })
-        );
-        assert!(ctx.messages.len() < before);
-    }
-
-    #[test]
-    fn test_compact_to_tool_results_only_prefers_tool_messages() {
+    fn dropping_tool_results_keeps_the_rest() {
         let mut ctx = ContextMemory::new("system", 1000);
         ctx.add_user_message("user");
         ctx.add_assistant_text("ok");
         ctx.add_message(Message::tool_result("tc1", "result"));
         ctx.add_message(Message::tool_result("tc2", "result"));
-        let evicted = ctx.compact_to(0, CompactMode::ToolResultsOnly);
-        assert_eq!(evicted.len(), 2);
-        assert!(evicted.iter().all(|m| m.role == Role::Tool));
-        assert_eq!(ctx.messages.len(), 2); // user + assistant preserved
+        assert_eq!(ctx.drop_tool_results(0), 2);
+        assert_eq!(texts(&ctx), ["user", "ok"]);
     }
 
     fn image_result(id: &str, path: &str, bytes: usize) -> Message {
@@ -2678,11 +2793,11 @@ mod tests {
         .await
         .unwrap();
         // Lines 1–2: the earlier conversation; 3: the mark; 4: the prompt;
-        // 5–32: the 28 messages.
+        // 5–32: the 28 messages, the last two of which are kept.
         let summary = texts(&ctx)
             .into_iter()
             .find(|text| text.starts_with(context_compaction::COMPACTION_SUMMARY_PREFIX))
             .unwrap();
-        assert!(summary.contains("lines 4–32"), "{summary}");
+        assert!(summary.contains("lines 4–30"), "{summary}");
     }
 }

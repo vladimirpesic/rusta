@@ -823,6 +823,38 @@ impl BackgroundManager {
         tasks.values().map(|t| t.summary()).collect()
     }
 
+    /// The reminder of this agent's tasks that have not finished, for a
+    /// conversation that lost the calls which started them (compaction).
+    /// `None` when there are none.
+    pub fn running_reminder(&self) -> Option<String> {
+        let tasks = self.tasks.lock_or_recover();
+        let mut running: Vec<&BackgroundTask> = tasks
+            .values()
+            .filter(|task| task.owner == self.owner && !task.status.is_terminal())
+            .collect();
+        if running.is_empty() {
+            return None;
+        }
+        running.sort_by_key(|task| task.seq);
+        let lines: Vec<String> = running
+            .iter()
+            .map(|task| {
+                let kind = match task.kind {
+                    TaskKind::Agent => "sub-agent",
+                    TaskKind::Shell => "command",
+                };
+                format!("- {} ({kind}): {}", task.id, task.command)
+            })
+            .collect();
+        Some(format!(
+            "<system-reminder>\nThese background tasks are still running after the compaction:\n\
+             {}\nEach sends a notification when it finishes, so do not start them again. \
+             `task_list` lists them, and `task_output` shows what one wrote so far.\n\
+             </system-reminder>",
+            lines.join("\n")
+        ))
+    }
+
     /// Return the current output for a task, if it exists.
     pub async fn output(&self, id: &str, offset: usize, limit: Option<usize>) -> Option<String> {
         let (stdout_path, stderr_path) = {
@@ -1412,6 +1444,38 @@ mod tests {
         let output = manager.output(&id, 0, None).await.unwrap();
         assert!(output.contains("hello"));
         assert!(output.contains("world"));
+    }
+
+    /// The reminder names this agent's unfinished tasks in the order they were
+    /// started, and nobody else's.
+    #[tokio::test]
+    async fn the_running_reminder_names_this_agents_unfinished_tasks() {
+        let (manager, _dir) = temp_manager();
+        assert_eq!(manager.running_reminder(), None);
+        let cwd = std::env::current_dir().unwrap();
+        let spawn = |manager: &BackgroundManager, command: &str| {
+            manager.spawn(command, cwd.clone(), HashMap::new(), None)
+        };
+        let done = spawn(&manager, "true");
+        let first = spawn(&manager, "sleep 60");
+        let second = spawn(&manager, "sleep 61");
+        let other = manager.scoped();
+        let theirs = spawn(&other, "sleep 62");
+        wait_until("the first task to finish", || settled(&manager, &done)).await;
+
+        let reminder = manager.running_reminder().unwrap();
+        let lines: Vec<&str> = reminder.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(
+            lines,
+            [
+                format!("- {first} (command): sleep 60"),
+                format!("- {second} (command): sleep 61")
+            ]
+        );
+        assert!(other.running_reminder().unwrap().contains(&theirs));
+        for id in [&first, &second, &theirs] {
+            manager.stop(id);
+        }
     }
 
     /// A sub-agent that never settles must be cancelled at its deadline rather

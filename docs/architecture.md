@@ -128,9 +128,9 @@ behind — is dropped, since Moonshot and Z.AI reject an empty assistant message
 on every resend, which would wedge the session. A tool call left without a
 result is answered, and duplicate tool-call ids are made unique.
 
-**Compaction.** When the conversation passes 90 % of the model's context window,
-Rusta compacts it before the next request instead of waiting for the provider to
-reject one. A model that keeps part of its window free for output compacts
+**Compaction.** When the next request — system prompt, tool table and
+conversation — would pass 90 % of the model's context window, Rusta compacts the
+conversation first instead of waiting for the provider to reject the request. A model that keeps part of its window free for output compacts
 before the conversation grows into that part: DeepSeek keeps 256K, so it
 compacts at 786,432 tokens of its 1M window. The conversation is measured as
 the model counts it: Rusta estimates four characters a token, and every reply
@@ -140,18 +140,27 @@ a ratio outside 0.5–3, teaches nothing; another model starts over). `/context`
 shows what the next request holds, part by part, and how far the conversation
 is from that point.
 
-- **The model writes a handoff summary.** The request carries the real
-  conversation, trimmed from the oldest end to fit the window, and asks for the
-  goals and constraints in force, decisions made, commands run and files changed
-  (with exact identifiers and error lines), what is still unknown, and the
-  remaining plan in order. `/compact <instruction>` adds a focus hint.
-- **The compacted history** keeps your own messages verbatim: the oldest and the
-  most recent, up to about 20,000 tokens. It then holds the summary, with the
-  live todo list and a pointer to the replaced lines in the session's records
-  file attached below it. Last comes a reminder to continue the work in progress,
-  so the model resumes the latest request rather than reading the summary as an
-  answer. `read_file` and `grep` can open the records file and its blob
+- **The model writes a handoff summary.** The request carries the conversation as
+  the provider last had it, so its prompt cache serves it, and only one that does
+  not fit the window is trimmed, from the oldest end. It asks for the goals,
+  standing preferences and constraints in force, decisions made, commands run and
+  files changed across the whole conversation (with exact identifiers and error
+  lines), which checks a later change left unverified, what is still unknown, and
+  the remaining plan in order. `/compact <instruction>` adds a focus hint. A reply
+  that calls tools is refused and asked for again; it is never taken for the
+  summary.
+- **The compacted history** keeps your own messages: the first and the latest
+  request whole, each up to an eighth of the window, and of those in between the
+  oldest and the most recent that fit whole in 20,000 tokens. It then holds the
+  summary, with the live todo list and a pointer to the replaced lines in the
+  session's records file attached below it, and after it the latest step as it
+  was, with its tool results, when that fits half the window with the rest.
+  Unless a request of yours waits for its answer, a reminder to continue the work
+  in progress comes last, so the model resumes it rather than reading the summary
+  as an answer. `read_file` and `grep` can open the records file and its blob
   directory, although they lie outside the allowed paths.
+- **Background tasks still running** are named in a reminder, so that the model
+  neither forgets them nor starts them again.
 - **The files it was working with come back** after that reminder, as they are
   now, so the model need not read them again: the ones it read or wrote last, up
   to five, each within 10,000 tokens, together within half the room the
@@ -161,7 +170,10 @@ is from that point.
 - **If no summary can be had** after `compaction_max_attempts` model requests
   (default 5; retries and shrinks count), the oldest messages are removed
   instead. The first and the latest message you wrote are always kept, and a
-  note records how many messages went and where they can still be read.
+  note records how many messages went and where they can still be read. After
+  three compactions in a row without a summary, or one whose request could not be
+  made to fit the window, Rusta stops asking the model for one until `/compact`
+  gets one or the model changes.
 - **Progress is reported:** `[compaction] …` on stderr in headless mode, a line
   in the REPL and the TUI, and `compaction` events (`started`, then
   `summarized`, `evicted` or `unchanged`) with `--stream-json`.

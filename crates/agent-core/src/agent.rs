@@ -986,7 +986,9 @@ impl Agent {
             },
         )
         .await?;
-        disclosure.lock_or_recover().forget_announcements();
+        disclosure
+            .lock_or_recover()
+            .forget_announcements(self.context.raw_messages());
         self.tool_ctx.agents_md.lock_or_recover().forget_reminders();
         self.context.persist().await?;
         Ok(notice)
@@ -1014,7 +1016,9 @@ impl Agent {
     /// step puts them back.
     fn forget_context_artifacts(&self) {
         if let Some(disclosure) = &self.tool_ctx.tool_disclosure {
-            disclosure.lock_or_recover().forget_announcements();
+            disclosure
+                .lock_or_recover()
+                .forget_announcements(self.context.raw_messages());
         }
         self.tool_ctx.agents_md.lock_or_recover().forget_reminders();
     }
@@ -1468,7 +1472,9 @@ impl Agent {
             tools_left_out,
             window: budget.max_tokens(),
             compaction_at: budget.proactive_threshold(),
-            compaction_measure: self.context.estimate_tokens(),
+            compaction_measure: self
+                .context
+                .as_counted(self.context.request_estimate(&tools)),
             token_scale: self.context.token_scale(),
         }
     }
@@ -2924,7 +2930,12 @@ mod tests {
                 .history()
                 .into_iter()
                 .skip(1)
-                .chain((0..40).map(|i| Message::user(format!("note {i}: {}", "x".repeat(2_000)))))
+                .chain((0..40).flat_map(|i| {
+                    [
+                        Message::user(format!("question {i}")),
+                        Message::assistant_text("x".repeat(2_000)),
+                    ]
+                }))
                 .collect(),
         );
         let summarizer = RecordingLlm {
@@ -4751,8 +4762,9 @@ mod tests {
     }
 
     /// Past 90 % of the window, a turn compacts before its request: the model
-    /// then sees the task, the latest request, the summary and, last, the
-    /// continuation anchor — and the front-end hears about both ends of it.
+    /// then sees the task, the summary, the latest step as it was and, last,
+    /// the request it has to answer — and the front-end hears about both ends
+    /// of it.
     #[tokio::test]
     async fn a_turn_compacts_proactively_before_its_request() {
         let temp = tempfile::tempdir().unwrap();
@@ -4804,37 +4816,35 @@ mod tests {
             "{notices:?}"
         );
 
-        // The one chat request went out compacted. Adjacent user messages are
-        // merged on the wire, so the task, the latest request, the summary
-        // and the anchor arrive as one user message, in that order. (A
-        // trailing system message may follow: the empty-loadable-tools
-        // announcement, given once per session.)
+        // The one chat request went out compacted, the last exchange kept.
+        // Adjacent user messages are merged on the wire, so the task and the
+        // summary arrive as one. (A trailing system message may follow: the
+        // empty-loadable-tools announcement, given once per session.)
         let requests = llm.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
-        let request = &requests[0];
-        assert!(
-            !request
-                .iter()
-                .any(|m| m.role == lm_bridge::message::Role::Tool)
-        );
-        let last = request
+        let conversation: Vec<&Message> = requests[0]
             .iter()
-            .rev()
-            .find(|m| m.role == lm_bridge::message::Role::User)
-            .unwrap()
-            .text_content();
-        let order = [
-            "the task: port the parser",
-            "now add tests",
-            "Ported the lexer; tests remain.",
-            crate::context_compaction::COMPACTION_CONTINUATION_TEXT,
-        ]
-        .map(|part| {
-            last.find(part)
-                .unwrap_or_else(|| panic!("{part} missing: {last}"))
-        });
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
-        assert!(last.ends_with(crate::context_compaction::COMPACTION_CONTINUATION_TEXT));
+            .filter(|m| m.role != lm_bridge::message::Role::System)
+            .collect();
+        let [opening, call, result, asked] = conversation.as_slice() else {
+            panic!("{conversation:?}");
+        };
+        let opening = opening.text_content();
+        assert!(
+            opening.starts_with("the task: port the parser"),
+            "{opening}"
+        );
+        assert!(
+            opening.contains("Ported the lexer; tests remain."),
+            "{opening}"
+        );
+        assert_eq!(call.tool_calls[0].id, "tc11");
+        assert_eq!(result.tool_call_id.as_deref(), Some("tc11"));
+        assert!(
+            asked.text_content().ends_with("now add tests"),
+            "{}",
+            asked.text_content()
+        );
     }
 
     /// `/compact <instruction>`: the focus text reaches the summarizer as an
@@ -6983,7 +6993,8 @@ mod tests {
         let budget = agent.context.budget();
         assert_eq!(usage.window, budget.max_tokens());
         assert_eq!(usage.compaction_at, budget.proactive_threshold());
-        assert_eq!(usage.compaction_measure, agent.context.estimate_tokens());
+        // The tool table counts, as it does in the request.
+        assert!(usage.compaction_measure > agent.context.estimate_tokens());
         assert_eq!(
             usage.total(),
             usage.parts.iter().map(|part| part.tokens).sum::<u64>()

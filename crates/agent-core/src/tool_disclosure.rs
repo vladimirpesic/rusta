@@ -321,16 +321,17 @@ impl ToolDisclosureState {
     }
 
     /// Forget which tools were announced and which definitions were
-    /// delivered, so the next step announces every loadable tool and delivers
-    /// the loaded ones' definitions again. Called when the history lost them
-    /// (compaction, a clear, an undo); loaded tools stay loaded. The
-    /// empty-set announcement is not repeated: it stays silent until a
-    /// `<tools_added>` announcement names new tools, and a session resumed
-    /// from a history that lost the marker announces it once via the fold
-    /// path.
-    pub fn forget_announcements(&mut self) {
+    /// delivered, but for what `history` still shows, so the next step
+    /// announces the other loadable tools and delivers the other loaded ones'
+    /// definitions again. Called when the history lost messages (compaction, a
+    /// clear, an undo); loaded tools stay loaded. The empty-set announcement is
+    /// not repeated: it stays silent until a `<tools_added>` announcement names
+    /// new tools, and a session resumed from a history that lost the marker
+    /// announces it once via the fold path.
+    pub fn forget_announcements(&mut self, history: &[Message]) {
         self.announced.clear();
         self.delivered.clear();
+        self.fold_announcements_from_history(history);
     }
 
     /// Compute the diff between the currently available dynamic tools and the
@@ -529,21 +530,21 @@ mod tests {
         state.load(["b", "a"]);
         assert_eq!(state.take_undelivered(), ["a", "b"]);
         assert!(state.take_undelivered().is_empty());
-        state.forget_announcements();
+        state.forget_announcements(&[]);
         assert_eq!(state.take_undelivered(), ["a", "b"]);
 
-        let delivered = Message {
-            role: Role::System,
-            content: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            tools: vec![lm_bridge::tool::Tool::new(
-                "c",
+        let declaring = |name: &str| {
+            Message::declaring_tools(vec![lm_bridge::tool::Tool::new(
+                name,
                 "",
                 serde_json::json!({"type": "object"}),
-            )],
-            partial: false,
+            )])
         };
+        // A definition the history still holds is not delivered again.
+        state.forget_announcements(&[declaring("b")]);
+        assert_eq!(state.take_undelivered(), ["a"]);
+
+        let delivered = declaring("c");
         let mut resumed = ToolDisclosureState::new();
         resumed.fold_announcements_from_history(&[delivered]);
         assert!(resumed.loaded().contains("c"));
@@ -871,7 +872,7 @@ mod tests {
         let mut state = ToolDisclosureState::new();
         let empty = std::collections::BTreeMap::new();
         state.take_announcement_messages(&empty);
-        state.forget_announcements();
+        state.forget_announcements(&[]);
         assert!(
             state.take_announcement_messages(&empty).is_empty(),
             "no trailing announcement after a compaction"
