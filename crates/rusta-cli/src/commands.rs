@@ -789,13 +789,11 @@ async fn switch_model_provider(
     let window = new_provider.context_window();
     let provider_label = new_provider.name().to_string();
     let model_label = new_provider.model_name().to_string();
-    // Priced at the endpoint the provider was just built for, before the
-    // session's settings name the new provider.
     let prices = crate::pricing::Prices::for_session(&ctx.cli, &provider_label, &ctx.config.prices);
 
     ctx.llm = Arc::new(ctx.llm_options.build_llm(new_provider));
-    ctx.cli.provider = Some(provider_label.clone());
-    ctx.cli.model = Some(model_label.clone());
+    ctx.cli
+        .switch_to(provider_label.clone(), model_label.clone());
 
     {
         let mut agent = ctx.agent.lock().await;

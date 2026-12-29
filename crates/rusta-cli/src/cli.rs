@@ -412,6 +412,12 @@ pub struct Cli {
     /// The config's `custom_headers`.
     #[arg(skip)]
     pub custom_headers: std::collections::BTreeMap<String, String>,
+
+    /// The provider that `api_key`, `api_key_env`, `base_url` and
+    /// `custom_headers` were given for, once the session has switched from it
+    /// ([`Self::switch_to`]); until then they are `provider`'s.
+    #[arg(skip)]
+    pub endpoint_provider: Option<String>,
 }
 
 /// `rusta sessions` subcommands.
@@ -560,6 +566,20 @@ impl Cli {
             eprintln!("warning: {KEY_ON_COMMAND_LINE}");
         }
         cli
+    }
+
+    /// The session goes on with `model` of `provider` (`/model`,
+    /// `/provider`). The endpoint and the key it was given stay the first
+    /// provider's: they are not sent to another one, and apply again once the
+    /// session is back.
+    pub fn switch_to(&mut self, provider: String, model: String) {
+        if self.endpoint_provider.is_none() {
+            self.endpoint_provider = Some(crate::provider_defaults::resolve_provider(
+                self.provider.as_deref(),
+            ));
+        }
+        self.provider = Some(provider);
+        self.model = Some(model);
     }
 
     /// Mints this run's id: the session id when one was given, otherwise a

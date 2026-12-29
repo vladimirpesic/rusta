@@ -73,7 +73,7 @@ pub(crate) fn build_provider_for(
     let explicit_model = model.or_else(|| {
         cli.model
             .clone()
-            .filter(|_| is_configured_provider(cli, &provider, endpoints::env_non_empty))
+            .filter(|_| provider_defaults::resolve_provider(cli.provider.as_deref()) == provider)
     });
     let billing = cli.billing.unwrap_or_default();
     let region = cli.region.unwrap_or_default();
@@ -245,14 +245,16 @@ pub(crate) fn requires_api_key(
 /// `provider` — so in both cases they belong to `cli.provider`. The REPL's
 /// `/provider glm` rebuilds against a different one, and reusing them there would
 /// send a Kimi key to Z.AI and earn an `invalid_authentication_error` that reads
-/// like a bad key. Scope them to the provider they were written for.
+/// like a bad key. Scope them to the provider they were written for, which a
+/// session that has switched keeps in `cli.endpoint_provider`.
 ///
 /// `env` reads `RUSTA_PROVIDER` when `cli` names no provider.
 fn is_configured_provider<F>(cli: &Cli, provider: &str, env: F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    provider_defaults::resolve_provider_with(cli.provider.as_deref(), env) == provider
+    let given_for = cli.endpoint_provider.as_ref().or(cli.provider.as_ref());
+    provider_defaults::resolve_provider_with(given_for.map(String::as_str), env) == provider
 }
 
 /// `--base-url` > `<PROVIDER>_BASE_URL` > the endpoint implied by billing+region.
@@ -445,6 +447,21 @@ mod provider_resolution_tests {
         assert_eq!(base_url(&cli, key_only), "https://api.deepseek.com");
 
         assert_eq!(resolve_api_key_with(&cli, "deepseek", |_| None), None);
+
+        // Nor once the session runs on DeepSeek, at its next `/model`; back on
+        // Kimi, they apply again.
+        cli.switch_to("deepseek".into(), "deepseek-flash".into());
+        cli.switch_to("deepseek".into(), "deepseek-v4-pro".into());
+        assert_eq!(
+            resolve_api_key_with(&cli, "deepseek", key_only).as_deref(),
+            Some("sk-deepseek-env")
+        );
+        assert_eq!(base_url(&cli, key_only), "https://api.deepseek.com");
+        cli.switch_to("kimi".into(), "k3.2-flash".into());
+        assert_eq!(
+            resolve_api_key_with(&cli, "kimi", key_only).as_deref(),
+            Some("sk-kimi-secret")
+        );
     }
 }
 
