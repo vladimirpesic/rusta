@@ -14,12 +14,13 @@ use chrono::{DateTime, Utc};
 use tokio::{
     io::BufReader,
     process::{Child, ChildStderr, ChildStdout},
-    sync::{Notify, Semaphore},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::lossy_lines::LossyLines;
+use crate::process_group::{KillOnDrop, Leftovers, STOP_GRACE};
 
 /// The stdout/stderr line readers handed over when a foreground command is
 /// adopted into the background — already partially consumed, still live.
@@ -298,6 +299,9 @@ pub struct BackgroundManager {
     /// The session's user hooks, when configured: TaskStarted fires here when
     /// a task spawns and Notification when one reaches a terminal state.
     user_hooks: Arc<std::sync::Mutex<Option<Arc<crate::user_hooks::UserHooks>>>>,
+    /// What finished commands left running, ended with the session; `None`
+    /// leaves it running for good.
+    leftovers: Option<Arc<Leftovers>>,
     /// The agent this handle belongs to. Clones share it.
     owner: u64,
     /// In unit tests, the temporary directory standing in for the user's data
@@ -367,6 +371,7 @@ impl BackgroundManager {
             finished: Arc::new(Notify::new()),
             agent_timeout: Some(DEFAULT_AGENT_TIMEOUT),
             user_hooks: Arc::new(std::sync::Mutex::new(None)),
+            leftovers: Some(Arc::new(Leftovers::default())),
             owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
             #[cfg(test)]
             scratch: None,
@@ -455,6 +460,56 @@ impl BackgroundManager {
         };
         *self.semaphore.lock_or_recover() = sem;
         self
+    }
+
+    /// Whether what finished commands leave running (`server &`) goes on
+    /// running when the session ends, rather than ending with it.
+    #[must_use]
+    pub fn with_leftovers_kept(mut self, kept: bool) -> Self {
+        self.leftovers = (!kept).then(Arc::default);
+        self
+    }
+
+    /// Whether what finished commands leave running outlives the session.
+    #[must_use]
+    pub fn keeps_leftovers(&self) -> bool {
+        self.leftovers.is_none()
+    }
+
+    /// The command `group` guards ended by itself. Returns whether it left
+    /// anything running; that is then ended with the session, unless it is to
+    /// be kept.
+    pub(crate) fn release(&self, group: KillOnDrop) -> bool {
+        group.release(self.leftovers.as_ref())
+    }
+
+    /// End everything the session's commands still run, before Rusta exits:
+    /// background tasks and sub-agents, and what finished commands left
+    /// running unless it is to be kept. Each process is asked to stop and,
+    /// after [`STOP_GRACE`], killed.
+    pub async fn shutdown(&self) {
+        for task in self.tasks.lock_or_recover().values() {
+            task.cancel.cancel();
+        }
+        let unfinished = || {
+            let tasks = self.tasks.lock_or_recover();
+            tasks.values().any(|task| task.notified.is_none())
+        };
+        // The grace, and the time their last output takes to read.
+        let deadline = tokio::time::Instant::now() + 3 * STOP_GRACE;
+        let tasks_ended = async {
+            while unfinished() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let leftovers_ended = async || {
+            if let Some(leftovers) = &self.leftovers {
+                leftovers.stop(STOP_GRACE).await;
+            }
+        };
+        tokio::join!(tasks_ended, leftovers_ended());
+        // What the tasks that ended just now left running.
+        leftovers_ended().await;
     }
 
     /// Set the number of output lines kept in memory per task.
@@ -674,18 +729,14 @@ impl BackgroundManager {
         }
 
         let tasks = self.tasks.clone();
-        let semaphore = self.semaphore.clone();
+        let semaphore = self.semaphore.lock_or_recover().clone();
         let announcer = self.announcer();
         let id_spawn = id.clone();
         tokio::spawn(async move {
-            let sem = {
-                let guard = semaphore.lock_or_recover();
-                guard.clone()
-            };
-            let _permit = if let Some(sem) = sem.as_ref() {
-                Some(sem.acquire().await.expect("semaphore should not be closed"))
-            } else {
-                None
+            let Some(_permit) = free_place(semaphore, &cancel).await else {
+                set_status(&tasks, &id_spawn, TaskStatus::Stopped);
+                announcer.announce(&id_spawn);
+                return;
             };
             set_status(&tasks, &id_spawn, TaskStatus::Running);
             // Bound the sub-agent. A headless `-p` turn *waits* for agent tasks
@@ -763,21 +814,18 @@ impl BackgroundManager {
         }
 
         let tasks = self.tasks.clone();
-        let semaphore = self.semaphore.clone();
+        let semaphore = self.semaphore.lock_or_recover().clone();
+        let leftovers = self.leftovers.clone();
         let announcer = self.announcer();
         let id_spawn = id.clone();
         tokio::spawn(async move {
-            let sem = {
-                let guard = semaphore.lock_or_recover();
-                guard.clone()
-            };
-            let _permit = if let Some(sem) = sem.as_ref() {
-                Some(sem.acquire().await.expect("semaphore should not be closed"))
-            } else {
-                None
+            let Some(_permit) = free_place(semaphore, &cancel).await else {
+                set_status(&tasks, &id_spawn, TaskStatus::Stopped);
+                announcer.announce(&id_spawn);
+                return;
             };
             set_status(&tasks, &id_spawn, TaskStatus::Running);
-            run_task(
+            let group = run_task(
                 id_spawn.clone(),
                 command,
                 cwd,
@@ -787,6 +835,9 @@ impl BackgroundManager {
                 tasks,
             )
             .await;
+            if let Some(group) = group {
+                group.release(leftovers.as_ref());
+            }
             announcer.announce(&id_spawn);
         });
 
@@ -837,10 +888,11 @@ impl BackgroundManager {
         }
 
         let tasks = self.tasks.clone();
+        let leftovers = self.leftovers.clone();
         let announcer = self.announcer();
         let id_spawn = id.clone();
         tokio::spawn(async move {
-            run_adopted_task(
+            let group = run_adopted_task(
                 id_spawn.clone(),
                 child,
                 readers,
@@ -850,6 +902,7 @@ impl BackgroundManager {
                 tasks,
             )
             .await;
+            group.release(leftovers.as_ref());
             announcer.announce(&id_spawn);
         });
 
@@ -982,6 +1035,27 @@ impl Default for BackgroundManager {
     }
 }
 
+/// Wait for a place among the tasks that may run at once: a permit to hold
+/// while the task runs, `None` inside when there is no limit. `None` when the
+/// task is stopped first.
+async fn free_place(
+    places: Option<Arc<Semaphore>>,
+    cancel: &CancellationToken,
+) -> Option<Option<OwnedSemaphorePermit>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        permit = async {
+            match places {
+                Some(places) => places.acquire_owned().await.ok(),
+                None => None,
+            }
+        } => Some(permit),
+    }
+}
+
+/// Run a background command to its end. Returns the guard of what it may have
+/// left running, unless it could not be started.
 async fn run_task(
     id: String,
     command: String,
@@ -990,7 +1064,7 @@ async fn run_task(
     cancel: CancellationToken,
     timeout: Option<Duration>,
     tasks: Arc<Mutex<HashMap<String, BackgroundTask>>>,
-) {
+) -> Option<KillOnDrop> {
     let mut cmd = crate::child_env::command("sh");
     cmd.arg("-c")
         .arg(&command)
@@ -1018,12 +1092,12 @@ async fn run_task(
                 format!("spawn failed: {e}"),
                 &mut OutputFile::default(),
             );
-            return;
+            return None;
         }
     };
 
     // Rusta going away takes the task and what it started along.
-    let mut group = crate::process_group::KillOnDrop::new(&child);
+    let group = KillOnDrop::new(&child);
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
 
@@ -1056,12 +1130,13 @@ async fn run_task(
     // the status (`task_output`, a waiter) reads all of it.
     drain_output(&tasks, &id, [stdout_handle, stderr_handle]).await;
     finalize_exit(&tasks, &id, status, &cancel).await;
-    group.disarm();
+    Some(group)
 }
 
 /// Manage a foreground command that was adopted into the background after its
 /// timeout fired. The child is already running; we seed its captured output,
 /// keep draining its live readers, and wait for it to exit or be stopped.
+/// Returns the guard of what it may have left running.
 async fn run_adopted_task(
     id: String,
     mut child: Child,
@@ -1070,7 +1145,7 @@ async fn run_adopted_task(
     seed_stderr: String,
     cancel: CancellationToken,
     tasks: Arc<Mutex<HashMap<String, BackgroundTask>>>,
-) {
+) -> KillOnDrop {
     // Replay what the command already printed in the foreground.
     let mut out = OutputFile::default();
     for line in seed_stdout.lines() {
@@ -1080,7 +1155,7 @@ async fn run_adopted_task(
         append_stderr(&tasks, &id, line.to_string(), &mut out);
     }
 
-    let mut group = crate::process_group::KillOnDrop::new(&child);
+    let group = KillOnDrop::new(&child);
     let (mut stdout_lines, mut stderr_lines) = readers;
     let tasks_stdout = tasks.clone();
     let id_stdout = id.clone();
@@ -1105,7 +1180,7 @@ async fn run_adopted_task(
     // As in `run_task`: the output is in before the task is marked finished.
     drain_output(&tasks, &id, [stdout_handle, stderr_handle]).await;
     finalize_exit(&tasks, &id, status, &cancel).await;
-    group.disarm();
+    group
 }
 
 /// Wait for a task's output `readers` to reach the end of their pipes, once
@@ -1161,7 +1236,7 @@ async fn wait_or_stop(
             &mut OutputFile::default(),
         ),
     }
-    crate::process_group::stop(child, crate::process_group::STOP_GRACE).await
+    crate::process_group::stop(child, STOP_GRACE).await
 }
 
 /// Record a task's terminal status and exit code from the `wait()` result,
@@ -1601,6 +1676,29 @@ mod tests {
         manager.stop(&id1);
         wait_until("the queued task to run", || settled(&manager, &id2)).await;
         assert_eq!(manager.status(&id2), Some(TaskStatus::Completed));
+    }
+
+    /// Shutting down stops every task: one still waiting for its turn never
+    /// runs.
+    #[tokio::test]
+    async fn shutting_down_stops_running_and_queued_tasks() {
+        let (manager, dir) = temp_manager();
+        let manager = manager.with_max_running_tasks(1);
+        let cwd = dir.path().to_path_buf();
+        let running = manager.spawn("sleep 300", cwd.clone(), HashMap::new(), None);
+        wait_until("the first task to start", || {
+            manager.status(&running) == Some(TaskStatus::Running)
+        })
+        .await;
+        let queued = manager.spawn("echo ran > ran", cwd, HashMap::new(), None);
+
+        manager.shutdown().await;
+
+        for id in [&running, &queued] {
+            assert_eq!(manager.status(id), Some(TaskStatus::Stopped));
+        }
+        assert_eq!(manager.pending_completion_count(), 2);
+        assert!(!dir.path().join("ran").exists(), "the queued task ran");
     }
 
     /// Stopping a task stops what its command started too.

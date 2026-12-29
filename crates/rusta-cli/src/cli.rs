@@ -214,6 +214,19 @@ pub struct Cli {
     #[arg(long, env = "RUSTA_BACKGROUND_MAX_RUNNING_TASKS")]
     pub background_max_running_tasks: Option<usize>,
 
+    /// Let what finished commands left running (`server &`, `nohup server &`)
+    /// go on when Rusta exits, instead of ending it. Background tasks end with
+    /// Rusta either way.
+    #[arg(
+        long,
+        env = "RUSTA_KEEP_PROCESSES_ON_EXIT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub keep_processes_on_exit: Option<bool>,
+
     /// Budget for one tool result, in characters, before it is cut to a head and
     /// a tail and the full output saved to a file the model can read back.
     /// Defaults to 50000; `0` disables the cap.

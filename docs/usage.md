@@ -69,8 +69,10 @@ asked about on the terminal (see [Permissions](permissions.md)).
 **Background work.** If the model launches sub-agents (`agent`, `agent_swarm`)
 and then finishes, a headless run holds the turn open until they reach a
 terminal state and feeds their results back to the model, rather than exiting
-and killing them. Only sub-agents hold the turn; a background shell command
-started with `bash` is expected to outlive it. `Ctrl+C` interrupts the wait.
+and killing them. Only sub-agents hold the turn: a background shell command
+started with `bash` is stopped when the run ends (see
+[Shell and background work](tools.md#shell-and-background-work)). `Ctrl+C`
+interrupts the wait.
 `--headless-background-mode` chooses the policy: `steer` (the default) also keeps
 taking turns while goals, scheduled prompts or their notifications are pending,
 `drain` waits for sub-agents without another model turn, and `exit` ends at

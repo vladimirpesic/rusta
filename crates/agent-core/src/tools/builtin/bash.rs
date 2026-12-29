@@ -22,6 +22,13 @@ pub(crate) const MAX_TIMEOUT_SECONDS: u64 = 5 * 60;
 const MAX_BACKGROUND_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
 /// Maximum bytes of combined stdout/stderr to capture before truncating.
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Follows the output of a command that left processes running.
+const LEFT_RUNNING_NOTE: &str = "[The command left processes running. They are no task you can \
+    check or stop with the task tools, and they end when Rusta exits, unless the user sets \
+    `keep_processes_on_exit`.]";
+/// The same, where they outlive Rusta.
+const KEPT_RUNNING_NOTE: &str = "[The command left processes running. They are no task you can \
+    check or stop with the task tools, and they go on running after Rusta exits.]";
 const TRUNCATION_MARKER: &str = "\n[Output truncated after 16 MiB]";
 
 pub struct BashTool {
@@ -35,8 +42,9 @@ impl BashTool {
                 "bash",
                 "Run a shell command. Use with care; destructive commands require approval. \
                  For a server, a watcher, or a build or test run you need not wait for, set \
-                 run_in_background: the call returns a task id at once, the command runs until it \
-                 exits or is stopped, and you are told when it ends.",
+                 run_in_background, not `&` or `nohup`: the call returns a task id at once, the \
+                 command runs until it exits, is stopped or Rusta exits, and you are told when it \
+                 ends.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -320,8 +328,9 @@ impl ExecutableTool for BashTool {
                 return ExecutableToolResult::error(format!("Failed to wait for command: {e}"));
             }
         };
-        // What a finished command left running on purpose (`server &`) stays.
-        group.disarm();
+        // What a finished command left running on purpose (`server &`) goes
+        // on, and the model learns what becomes of it.
+        let left_running = ctx.background.release(group);
 
         if timed_out {
             return ExecutableToolResult::error(format!(
@@ -339,6 +348,16 @@ impl ExecutableTool for BashTool {
             }
             text.push_str("STDERR:\n");
             text.push_str(&stderr_text);
+        }
+        if left_running {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(if ctx.background.keeps_leftovers() {
+                KEPT_RUNNING_NOTE
+            } else {
+                LEFT_RUNNING_NOTE
+            });
         }
 
         if exit_status.success() {
@@ -425,10 +444,11 @@ mod tests {
 
     /// A command killed for overrunning its timeout takes what it started
     /// along; so does a call dropped while its command runs (a cancelled
-    /// turn). What a finished command left running on purpose stays.
+    /// turn). What a finished command left running on purpose stays until the
+    /// session ends, or for good where it is to be kept.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_command_stopped_takes_what_it_started_and_a_finished_one_does_not() {
+    async fn what_a_command_started_goes_with_it_or_with_the_session() {
         use crate::process_group::testing::{
             can_see_processes, gone, kill_process, pid_in, running,
         };
@@ -475,20 +495,31 @@ mod tests {
             "the sleep outlived its dropped call"
         );
 
-        let file = dir.path().join("left");
-        let result = BashTool::new()
-            .execute(
-                json!({"command": format!("sleep 300 > /dev/null 2>&1 & echo $! > {}", file.display())}),
-                &ctx(),
-                "t",
-            )
-            .await;
-        assert!(!result.is_error, "{}", result.text_content());
-        let server = pid_in(&file).await;
-        assert!(
-            running(server),
-            "a finished command's background process stays"
-        );
+        let leave = async |context: &ExecutableToolContext, name: &str| {
+            let file = dir.path().join(name);
+            let command = format!("sleep 300 > /dev/null 2>&1 & echo $! > {}", file.display());
+            let result = BashTool::new()
+                .execute(json!({"command": command}), context, "t")
+                .await;
+            assert!(!result.is_error, "{}", result.text_content());
+            (pid_in(&file).await, result.text_content())
+        };
+        // Until the session ends.
+        let context = ctx();
+        let (server, text) = leave(&context, "left").await;
+        assert!(running(server), "it runs on after its command");
+        assert_eq!(text, LEFT_RUNNING_NOTE);
+        context.background.shutdown().await;
+        assert!(gone(server).await, "it outlived the session");
+        // Or for good.
+        let mut context = ctx();
+        let background = (*context.background).clone().with_leftovers_kept(true);
+        context.background = std::sync::Arc::new(background);
+        let (server, text) = leave(&context, "kept").await;
+        assert_eq!(text, KEPT_RUNNING_NOTE);
+        context.background.shutdown().await;
+        drop(context);
+        assert!(running(server), "it is kept running");
         kill_process(server);
     }
 

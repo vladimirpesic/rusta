@@ -86,17 +86,27 @@ fn tracing_filter_directives(rust_log: Option<&str>) -> String {
 }
 
 /// Ctrl+C, or on Unix the SIGTERM a supervisor sends — `timeout`, `kill`, a
-/// container or CI job being stopped. Either cancels the turn, and a cancelled
-/// turn records what it did before the process exits, so the session can be
-/// resumed, the step in progress included.
+/// container or CI job being stopped — or the SIGHUP of a terminal being
+/// closed, unless Rusta was started to survive it (`nohup`). Each cancels the
+/// turn, and a cancelled turn records what it did before the process exits, so
+/// the session can be resumed, the step in progress included.
 ///
 /// Returns `true` for Ctrl+C (SIGINT) — a cancel the user asked for, which
-/// the interruption reminder follows — and `false` for SIGTERM, which gets no
-/// reminder.
-async fn interrupt_signal() -> bool {
+/// the interruption reminder follows — and `false` for the others, which get
+/// no reminder. `headless`: whether the run answers one prompt.
+async fn interrupt_signal(headless: bool) -> bool {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
+        let hangup = async {
+            if !hangup_ignored(headless)
+                && let Ok(mut sighup) = signal(SignalKind::hangup())
+                && sighup.recv().await.is_some()
+            {
+                return;
+            }
+            std::future::pending().await
+        };
         match (
             signal(SignalKind::interrupt()),
             signal(SignalKind::terminate()),
@@ -105,13 +115,31 @@ async fn interrupt_signal() -> bool {
                 tokio::select! {
                     _ = sigint.recv() => return true,
                     _ = sigterm.recv() => return false,
+                    () = hangup => return false,
                 }
             }
             _ => warn!("cannot listen for SIGINT/SIGTERM; only Ctrl+C will stop the run"),
         }
     }
+    #[cfg(not(unix))]
+    let _ = headless;
     tokio::signal::ctrl_c().await.ok();
     true
+}
+
+/// Whether Rusta was started with SIGHUP ignored, as `nohup` starts it:
+/// listening for the signal would undo that. Linux tells; elsewhere, it is
+/// assumed of a `headless` run, which is what one starts so.
+#[cfg(unix)]
+fn hangup_ignored(headless: bool) -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
+            // Bit 0 is signal 1, SIGHUP.
+            Some(u64::from_str_radix(mask.trim(), 16).ok()? & 1 == 1)
+        })
+        .unwrap_or(headless)
 }
 
 /// Install the tracing subscriber.
@@ -403,6 +431,11 @@ async fn main() -> anyhow::Result<()> {
     {
         agent = agent.with_background_max_tasks(max);
     }
+    agent = agent.with_processes_kept_on_exit(
+        cli.keep_processes_on_exit
+            .or(config.keep_processes_on_exit)
+            .unwrap_or(false),
+    );
     // `--max-turns` / `RUSTA_MAX_TURNS` win over the config file; the Agent's
     // built-in default (100) applies when neither is set.
     // Fails fast: a pool that cannot resolve is better found before the first
@@ -713,14 +746,18 @@ async fn main() -> anyhow::Result<()> {
         model_switch: commands::ModelSwitch::default(),
     };
 
-    let user_cancel = ctx.agent.lock().await.user_cancel_flag();
+    let (user_cancel, background) = {
+        let agent = ctx.agent.lock().await;
+        (agent.user_cancel_flag(), agent.background())
+    };
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
+    let headless = cli.prompt.is_some() || cli.prompt_file.is_some();
     tokio::spawn(async move {
-        if interrupt_signal().await {
+        if interrupt_signal(headless).await {
             // Ctrl+C is the user's own cancel: the turn it cuts short is
-            // followed by the interruption reminder. SIGTERM is not, and
-            // neither is a limit or a programmatic abort.
+            // followed by the interruption reminder. A signal from elsewhere
+            // is not, and neither is a limit or a programmatic abort.
             user_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         cancel_clone.cancel();
@@ -731,6 +768,9 @@ async fn main() -> anyhow::Result<()> {
     // matters most.
     let outcome = run_session(&cli, &mut ctx, cancel).await;
     hooks::session_end(user_hooks.as_ref(), hooks::ctrl_c_again()).await;
+    // Whichever way the process exits below, what its commands still run does
+    // not outlive it.
+    background.shutdown().await;
     match outcome? {
         0 => Ok(()),
         code => std::process::exit(code),

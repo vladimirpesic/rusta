@@ -120,9 +120,22 @@ of its own (on Windows, a process tree): `task_stop` and a background task's
 timeout send the group SIGTERM and, two seconds later, SIGKILL to what is left,
 and a foreground command killed at its timeout, or whose call is cancelled, is
 killed with everything it started. A call cancelled with its turn answers with
-what the command had printed by then. A command that finishes leaves alone what it
-started on purpose, such as `server > log 2>&1 &`. A task is marked finished
-only once its output is all in.
+what the command had printed by then. A task is marked finished only once its
+output is all in.
+
+What a finished command left running on purpose, such as `server > log 2>&1 &`,
+goes on until Rusta exits. The result of the command says so, because `task_list`
+and `task_stop` do not know such a process: a server started with
+`run_in_background` is one the agent can check, read and stop.
+
+When Rusta exits, however it does — the run ends or fails, `Ctrl+C`, SIGTERM, a
+closed terminal — it ends what its commands still run: background tasks, and
+what finished commands left running. Each gets SIGTERM and, two seconds later,
+SIGKILL. To let what finished commands left running go on after Rusta, set
+`keep_processes_on_exit = true` (`--keep-processes-on-exit`,
+`RUSTA_KEEP_PROCESSES_ON_EXIT`). Background tasks end either way, as Rusta is
+what reads their output. On Windows, which has no process groups, what a
+finished command left running always goes on.
 
 A command's output is read to its end whatever bytes it prints: a byte that is
 not valid UTF-8, from a Latin-1 file or a binary one, reads as U+FFFD, and the

@@ -174,6 +174,9 @@ pub struct Config {
     pub project_context_budget_tokens: Option<u64>,
     /// Maximum number of concurrently running background tasks.
     pub background_max_running_tasks: Option<usize>,
+    /// Let what finished commands left running (`server &`) go on when Rusta
+    /// exits, instead of ending it (default false).
+    pub keep_processes_on_exit: Option<bool>,
     /// Budget for one tool result, in characters, before it is cut and the full
     /// output saved to a spill file. Defaults to 50000; `0` disables the cap.
     pub tool_output_max_chars: Option<usize>,
@@ -492,6 +495,10 @@ impl Config {
         overlay_opt(
             &mut self.background_max_running_tasks,
             higher.background_max_running_tasks,
+        );
+        overlay_opt(
+            &mut self.keep_processes_on_exit,
+            higher.keep_processes_on_exit,
         );
         overlay_opt(
             &mut self.tool_output_max_chars,
@@ -970,6 +977,7 @@ headless_wait_ceiling_s = 1
 headless_max_turns = 1
 temperature = 0.1
 background_max_running_tasks = 1
+keep_processes_on_exit = true
 "#,
         )
         .expect("lower must parse");
@@ -996,6 +1004,7 @@ headless_wait_ceiling_s = 9
 headless_max_turns = 9
 temperature = 0.9
 background_max_running_tasks = 9
+keep_processes_on_exit = false
 "#,
         )
         .expect("higher must parse");
@@ -1026,6 +1035,7 @@ background_max_running_tasks = 9
         assert_eq!(lower.headless_max_turns, Some(9));
         assert_eq!(lower.temperature, Some(0.9));
         assert_eq!(lower.background_max_running_tasks, Some(9));
+        assert_eq!(lower.keep_processes_on_exit, Some(false));
     }
 
     /// **Per-server > global > built-in.** A server that names its own budget

@@ -670,6 +670,22 @@ impl Agent {
         self.rebuild_background(max, timeout)
     }
 
+    /// Let what finished commands leave running (`server &`) outlive the
+    /// session (`keep_processes_on_exit`), rather than end with it.
+    #[must_use]
+    pub fn with_processes_kept_on_exit(mut self, kept: bool) -> Self {
+        let background = (*self.tool_ctx.background).clone();
+        self.tool_ctx.background = Arc::new(background.with_leftovers_kept(kept));
+        self
+    }
+
+    /// The manager of the session's background work, to end it with
+    /// [`BackgroundManager::shutdown`].
+    #[must_use]
+    pub fn background(&self) -> Arc<BackgroundManager> {
+        self.tool_ctx.background.clone()
+    }
+
     /// Set how long a delegated sub-agent may run before it is cancelled.
     ///
     /// `None` removes the deadline. Prefer a bound: a headless turn waits for
@@ -741,7 +757,8 @@ impl Agent {
         let background = Arc::new(
             background
                 .with_max_running_tasks(max_tasks)
-                .with_agent_timeout(timeout),
+                .with_agent_timeout(timeout)
+                .with_leftovers_kept(self.tool_ctx.background.keeps_leftovers()),
         );
         self.tool_ctx.background = background.clone();
         self

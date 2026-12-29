@@ -173,6 +173,9 @@ skill_dirs = ["~/.config/rusta/skills"]
 
 # Concurrency
 background_max_running_tasks = 4
+# What finished commands left running (`server &`) ends when Rusta exits. true
+# lets it go on; background tasks end with Rusta either way (see docs/tools.md).
+# keep_processes_on_exit = false
 
 # Raw-byte budget for one image read_media sends (0 = none).
 image_read_byte_budget = 262144
@@ -310,6 +313,7 @@ config type.
 | `RUSTA_MAX_ATTEMPTS_PER_STEP` | Attempts for a single model call before its error is surfaced. `1` disables retrying; `0` takes the default of 10 |
 | `RUSTA_INFINITE_RETRY` | Retry failing model calls without limit (`--infinite-retry`, config `infinite_retry`). Rides out outages, overload and spent quota windows; a context overrun, a malformed request, a content-filter refusal or a local configuration error still ends the call |
 | `RUSTA_BACKGROUND_MAX_RUNNING_TASKS` | Maximum concurrently running background tasks |
+| `RUSTA_KEEP_PROCESSES_ON_EXIT` | `1`/`true` lets what finished commands left running (`server &`) go on when Rusta exits, instead of ending it (see [Tools](tools.md#shell-and-background-work)). Defaults to off |
 | `RUSTA_DISABLE_CRON` | Disable scheduled prompts (`cron_create`/`cron_list`/`cron_delete` do nothing). Any truthy value (`1`, `true`, `yes`, `on`) turns cron off |
 | `RUSTA_SUBAGENT_TIMEOUT_MS` | How long a delegated sub-agent may run before it is cancelled, in the foreground or the background. `0` removes the deadline; defaults to two hours |
 | `RUSTA_SWARM_TIMEOUT_MS` | How long each `agent_swarm` member may run before it is cancelled and reports `timed_out`. `0` removes the deadline; defaults to two hours |
