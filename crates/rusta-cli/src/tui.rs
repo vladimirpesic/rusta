@@ -440,7 +440,7 @@ impl App {
             // half-written input with it.
             let input = std::mem::take(&mut self.input);
             let cursor = self.cursor;
-            self.start_turn(first.envelope(), PromptOrigin::Cron).await;
+            self.start_turn(first.envelope(), PromptOrigin::Cron);
             self.input = input;
             self.cursor = cursor;
             for fire in fires {
@@ -478,7 +478,11 @@ impl App {
         }
         let life = commands::prompt_cache_life(&self.ctx.cli);
         let due = {
-            let agent = self.ctx.agent.lock().await;
+            // Only when the agent is free: an idle compaction under way holds
+            // the lock, and the ticker must not stall the screen for it.
+            let Ok(agent) = self.ctx.agent.try_lock() else {
+                return;
+            };
             let Some((elapsed, prompt_tokens)) = agent.last_request() else {
                 return;
             };
@@ -811,7 +815,7 @@ impl App {
         } else if text.starts_with('/') {
             self.run_command(&text).await;
         } else {
-            self.send_prompt(text).await;
+            self.send_prompt(text);
         }
     }
 
@@ -831,7 +835,7 @@ impl App {
             if text.starts_with('/') {
                 self.run_command(&text).await;
             } else {
-                self.send_prompt(text).await;
+                self.send_prompt(text);
             }
             return;
         }
@@ -896,7 +900,7 @@ impl App {
                     return; // a follow-up turn started; the queue waits for it
                 }
             } else {
-                self.send_prompt(text).await;
+                self.send_prompt(text);
                 return;
             }
         }
@@ -944,20 +948,25 @@ impl App {
         self.scroll_to_bottom();
         // `/swarm <task>` goes on to send its task.
         if succeeded && let Some(task) = follow_up {
-            self.send_prompt(task).await;
+            self.send_prompt(task);
             return true;
         }
         false
     }
 
     /// Send `text` as the user's prompt.
-    async fn send_prompt(&mut self, text: String) {
+    fn send_prompt(&mut self, text: String) {
         // A session that sat idle past its prompt cache's life sends the whole
-        // conversation again: say so before the request goes out.
-        let note = {
-            let agent = self.ctx.agent.lock().await;
-            commands::cache_expiry_note(&self.ctx.cli, &agent)
-        };
+        // conversation again: say so before the request goes out. An agent
+        // busy with an idle compaction (`try_lock` fails) is not waited for:
+        // the compaction already dealt with the cache, and the screen must
+        // stay live.
+        let note = self
+            .ctx
+            .agent
+            .try_lock()
+            .ok()
+            .and_then(|agent| commands::cache_expiry_note(&self.ctx.cli, &agent));
         if let Some(note) = note {
             self.messages.push(ChatMessage {
                 role: ChatRole::System,
@@ -965,11 +974,15 @@ impl App {
             });
             self.scroll_to_bottom();
         }
-        self.start_turn(text, PromptOrigin::User).await;
+        self.start_turn(text, PromptOrigin::User);
     }
 
     /// Start a turn on `text`, a prompt from `origin`.
-    async fn start_turn(&mut self, text: String, origin: PromptOrigin) {
+    ///
+    /// The agent lock is taken by the task this spawns, not here: an idle
+    /// compaction under way holds it while it asks the model for a summary,
+    /// and the screen must stay live until the turn can begin.
+    fn start_turn(&mut self, text: String, origin: PromptOrigin) {
         debug_assert!(!self.turn_active, "agent lock taken while a turn runs");
         // A new turn starts a new idle stretch: an idle compaction may run
         // when this turn's cache is about to expire.
@@ -984,16 +997,7 @@ impl App {
         self.scroll_to_bottom();
 
         let agent = self.ctx.agent.clone();
-        {
-            let mut agent = agent.lock().await;
-            let tool_event_sender: ToolEventSender = Arc::new({
-                let tx = self.tool_event_tx.clone();
-                move |event| {
-                    let _ = tx.send(event);
-                }
-            });
-            agent.set_tool_event_sender(tool_event_sender);
-        }
+        let tool_event_tx = self.tool_event_tx.clone();
         let llm = self.ctx.llm.clone();
         self.prompt_cancel = CancellationToken::new();
         let cancel = self.prompt_cancel.clone();
@@ -1031,9 +1035,12 @@ impl App {
         self.status = "Thinking...".into();
         self.turn_active = true;
         self.task = Some(tokio::spawn(async move {
+            let mut agent = agent.lock().await;
+            let tool_event_sender: ToolEventSender = Arc::new(move |event| {
+                let _ = tool_event_tx.send(event);
+            });
+            agent.set_tool_event_sender(tool_event_sender);
             agent
-                .lock()
-                .await
                 .prompt_from(origin, llm.as_ref(), text, callbacks, &cancel)
                 .await
         }));
@@ -1076,7 +1083,11 @@ impl App {
                     role: ChatRole::System,
                     text: format!("[compaction] {description}"),
                 });
-                self.status = format!("model: {}", self.ctx.llm.model_name());
+                // A turn started while the compaction ran has a status of its
+                // own — "Thinking..." — that its end message already replaced.
+                if !self.turn_active {
+                    self.status = format!("model: {}", self.ctx.llm.model_name());
+                }
                 self.scroll_to_bottom();
             }
         }

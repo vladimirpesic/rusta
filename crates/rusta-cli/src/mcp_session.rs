@@ -374,6 +374,12 @@ async fn forward_events(mut events: UnboundedReceiver<McpEvent>, roster: ToolRos
             } => {
                 for tool in tools {
                     let name = tool.tool_definition().name.clone();
+                    if roster.is_disabled(&name) {
+                        info!(
+                            "[mcp:{server}] tool {name} is switched off in the settings; not registered"
+                        );
+                        continue;
+                    }
                     let placement = if in_table.contains(&name) {
                         Placement::Table
                     } else if deferred {
@@ -395,6 +401,12 @@ async fn forward_events(mut events: UnboundedReceiver<McpEvent>, roster: ToolRos
                 // Always in the tool table: a rejected call tells the model to
                 // call it, so it must not first have to be loaded.
                 let name = tool.tool_definition().name.clone();
+                if roster.is_disabled(&name) {
+                    info!(
+                        "[mcp:{server}] auth tool {name} is switched off in the settings; not registered"
+                    );
+                    continue;
+                }
                 roster.register(tool);
                 info!("[mcp:{server}] registered auth tool {name}");
             }

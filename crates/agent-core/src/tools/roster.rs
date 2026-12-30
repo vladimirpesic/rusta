@@ -52,6 +52,13 @@ impl ToolRoster {
             .collect()
     }
 
+    /// Whether the settings switch `name` off (`[tools] disabled`): a tool
+    /// that joins under it is not registered, and a call to one is refused.
+    #[must_use]
+    pub fn is_disabled(&self, name: &str) -> bool {
+        self.registry.lock_or_recover().is_disabled(name)
+    }
+
     /// Add `tool`, or replace the one of its name, which keeps its place.
     /// Returns whether it is on demand.
     pub fn join(&self, tool: Arc<dyn ExecutableTool>, placement: Placement) -> bool {
@@ -173,5 +180,24 @@ mod tests {
         assert!(roster.unregister("large").is_some());
         assert!(roster.unregister("late").is_some());
         assert!(!roster.join(tool("later"), Placement::TableIfCheap));
+    }
+
+    /// A tool the settings switch off (`[tools] disabled`) does not join
+    /// through the roster, and is named as switched off.
+    #[test]
+    fn a_tool_switched_off_does_not_join() {
+        let registry = Arc::new(Mutex::new(ToolRegistry::new()));
+        registry
+            .lock()
+            .unwrap()
+            .set_disabled(&["mcp__github__*".to_string()]);
+        let roster = ToolRoster::new(Arc::clone(&registry), None);
+
+        assert!(roster.is_disabled("mcp__github__create_pr"));
+        assert!(!roster.is_disabled("read_file"));
+        roster.join(tool("mcp__github__create_pr"), Placement::Table);
+        assert!(roster.names().is_empty());
+        roster.join(tool("read_file"), Placement::Table);
+        assert_eq!(roster.names(), ["read_file"]);
     }
 }
