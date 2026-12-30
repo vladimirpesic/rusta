@@ -507,13 +507,16 @@ impl Agent {
         self.permissions.set_requester(requester);
     }
 
-    /// Name this sub-agent `agent_id`: on its approval requests, and on its
+    /// Name this sub-agent `agent_id`: on its approval requests, on its
+    /// hooks' payloads ([`crate::user_hooks::attach_agent_id`]) and on its
     /// tool events where its session shows sub-agents' work.
     pub fn name_subagent(&mut self, agent_id: Option<String>) {
         if let (Some(id), Some(sender)) = (&agent_id, &self.tool_ctx.subagent_tool_events) {
             let (id, sender) = (id.clone(), Arc::clone(sender));
             self.tool_event_sender = Some(Arc::new(move |event| sender(&id, event)));
         }
+        self.tool_ctx.agent_id.clone_from(&agent_id);
+        self.tool_ctx.background.set_agent_id(agent_id.clone());
         self.set_approval_requester(agent_id);
     }
 
@@ -792,6 +795,30 @@ impl Agent {
         self
     }
 
+    /// The fraction of the context window at which proactive compaction
+    /// starts (`compaction_threshold`): a ratio of 0.50–0.99; `None` — or a
+    /// value outside that range — keeps the default 90 %, as lowered by the
+    /// model's output reservation. Sub-agents inherit it.
+    #[must_use]
+    pub fn with_compaction_threshold(mut self, ratio: Option<f64>) -> Self {
+        self.tool_ctx.compaction_threshold = ratio;
+        self.set_context_budget(self.context.max_tokens());
+        self
+    }
+
+    /// Switch off the tools whose names `patterns` match (`[tools] disabled`):
+    /// an exact name, or an MCP glob such as `mcp__github__*`. The matching
+    /// tools are dropped from the registry — the ones already registered too —
+    /// and a call to one is refused. Sub-agents inherit the switches.
+    #[must_use]
+    pub fn with_disabled_tools(self, patterns: &[String]) -> Self {
+        let removed = self.registry.lock_or_recover().set_disabled(patterns);
+        if !removed.is_empty() {
+            tracing::info!("tools switched off in the settings: {}", removed.join(", "));
+        }
+        self
+    }
+
     /// Attach a user-interaction channel for tools like `ask_user`.
     #[must_use]
     pub fn with_user_interaction(
@@ -862,9 +889,10 @@ impl Agent {
     pub fn set_context_budget(&mut self, max_tokens: u64) {
         let reservation = self.llm.as_ref().and_then(|llm| llm.output_reservation());
         self.context
-            .set_budget(crate::context::ContextBudget::reserving_output(
+            .set_budget(crate::context::ContextBudget::with_threshold_ratio(
                 max_tokens,
                 reservation,
+                self.tool_ctx.compaction_threshold,
             ));
     }
 
@@ -966,6 +994,15 @@ impl Agent {
     /// prompt to the date reminder before it.
     pub fn has_user_input(&self) -> bool {
         self.context.has_real_user_input()
+    }
+
+    /// How long ago the session's last request was sent, and that request's
+    /// prompt in tokens, when its reply reported usage: what the front-ends'
+    /// cache expiry notice and idle compaction judge
+    /// ([`crate::cache_watch::expiry_notice`]).
+    #[must_use]
+    pub fn last_request(&self) -> Option<(std::time::Duration, u64)> {
+        self.context.last_request()
     }
 
     /// The conversation's first exchange: the user's first prompt and the
@@ -1186,6 +1223,12 @@ impl Agent {
         agent.tool_ctx.user_hooks = parent.user_hooks.clone();
         agent.tool_ctx.tool_output = parent.tool_output.clone();
         agent.tool_ctx.compaction_max_attempts = parent.compaction_max_attempts;
+        agent.tool_ctx.compaction_threshold = parent.compaction_threshold;
+        // The tools the settings switch off stay off for the sub-agent too.
+        if let Some(parent_registry) = &parent.tool_registry {
+            let patterns = parent_registry.lock_or_recover().disabled_patterns();
+            agent.registry.lock_or_recover().set_disabled(&patterns);
+        }
         agent.tool_ctx.readable_paths = parent.readable_paths.clone();
         agent.tool_ctx.repeat_breaker = parent.repeat_breaker;
         agent.tool_ctx.goal_judge = parent.goal_judge;
@@ -1720,6 +1763,7 @@ impl Agent {
                     "prompt".to_string(),
                     serde_json::Value::String(text.clone()),
                 );
+                crate::user_hooks::attach_agent_id(&mut fields, self.tool_ctx.agent_id.as_deref());
                 let outcome = hooks
                     .fire(
                         crate::user_hooks::UserHookEvent::UserPromptSubmit,
@@ -1767,6 +1811,7 @@ impl Agent {
                 "prompt".to_string(),
                 serde_json::Value::String(text.clone()),
             );
+            crate::user_hooks::attach_agent_id(&mut fields, self.tool_ctx.agent_id.as_deref());
             hooks
                 .fire(
                     crate::user_hooks::UserHookEvent::TurnStarted,
@@ -1924,6 +1969,7 @@ impl Agent {
             "reason".to_string(),
             serde_json::Value::String("user_interrupt".to_string()),
         );
+        crate::user_hooks::attach_agent_id(&mut fields, self.tool_ctx.agent_id.as_deref());
         hooks
             .fire(crate::user_hooks::UserHookEvent::Interrupt, "", fields)
             .await;
@@ -1941,6 +1987,7 @@ impl Agent {
             "error".to_string(),
             serde_json::Value::String(error.to_string()),
         );
+        crate::user_hooks::attach_agent_id(&mut fields, self.tool_ctx.agent_id.as_deref());
         hooks
             .fire(
                 crate::user_hooks::UserHookEvent::StopFailure,
@@ -1948,6 +1995,15 @@ impl Agent {
                 fields,
             )
             .await;
+    }
+
+    /// The latest goal's state, for a headless run's exit status.
+    pub fn goal_status(&self) -> Option<GoalStatus> {
+        self.tool_ctx
+            .goal_manager
+            .lock_or_recover()
+            .latest_goal()
+            .map(|goal| goal.status)
     }
 
     /// Whether an active goal is still in progress.
@@ -3453,6 +3509,41 @@ mod tests {
         assert!(names.contains("read_file"));
         assert!(names.contains("write_file"));
         assert!(!names.contains("bash"));
+    }
+
+    /// `[tools] disabled` switches tools off for the session's agent and its
+    /// sub-agents: neither offers them, and a call to one is refused.
+    #[test]
+    fn disabled_tools_stay_off_for_sub_agents() {
+        let agent = Agent::new_with_budget(std::path::PathBuf::from("."), "sys", 128_000)
+            .with_disabled_tools(&["bash".to_string(), "mcp__github__*".to_string()]);
+        assert!(!agent.has_tool("bash"));
+        assert!(agent.has_tool("read_file"));
+        assert!(
+            agent
+                .registry
+                .lock()
+                .unwrap()
+                .is_disabled("mcp__github__create_pr")
+        );
+
+        let child = Agent::spawn_child(&agent.tool_ctx, "sub", None);
+        assert!(!child.has_tool("bash"));
+        assert!(child.has_tool("read_file"));
+        assert!(
+            child
+                .registry
+                .lock()
+                .unwrap()
+                .is_disabled("mcp__github__create_pr")
+        );
+        // A tool registered on the child after the fact stays off too.
+        child
+            .registry
+            .lock()
+            .unwrap()
+            .register(Arc::new(crate::tools::builtin::BashTool::new()));
+        assert!(!child.has_tool("bash"));
     }
 
     /// A fresh agent has nothing to keep a headless run alive for; creating a
@@ -5590,6 +5681,7 @@ mod tests {
             when_to_use: None,
             disable_model_invocation: false,
             content: "Hello".to_string(),
+            path: None,
         });
         Arc::new(skills)
     }
@@ -5747,6 +5839,7 @@ mod tests {
             when_to_use: None,
             disable_model_invocation: false,
             content: "Review the diff.".to_string(),
+            path: None,
         });
         agent.set_skill_registry(Arc::new(skills));
         agent.set_profile_registry(Arc::new(ProfileRegistry::with_builtin_profiles()));
@@ -5757,113 +5850,6 @@ mod tests {
         assert!(
             listed.ends_with("Available skills:\n- review: Review the diff."),
             "{listed}"
-        );
-    }
-
-    /// A todo list with items open is reminded about after ten steps without
-    /// a change, and again ten steps after; a change restarts the count, and
-    /// a list with nothing open, or a sub-agent's, is never reminded about.
-    #[tokio::test]
-    async fn an_open_todo_list_is_reminded_about_after_ten_quiet_steps() {
-        const MARKER: &str = "The todo list has not been updated in the last";
-        let step = |name: &str, args: serde_json::Value| StepResult {
-            message: Message::assistant_tool_calls(vec![
-                ToolCall::new("tc", name).with_arguments(args.to_string()),
-            ]),
-            usage: TokenUsage::empty(),
-            finish_reason: Some(FinishReason::ToolCalls),
-            response_id: None,
-            stop_reason: None,
-        };
-        let todo = |action: &str, extra: serde_json::Value| {
-            let mut args = serde_json::json!({ "action": action });
-            args.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            step("todo_list", args)
-        };
-        // Each quiet step distinct, or the repeat breaker would end the turn.
-        let quiet = |n: usize| step("glob", serde_json::json!({ "pattern": format!("*.{n}") }));
-        // The requests before which a reminder was added, 1-based.
-        async fn reminded(agent: &mut Agent, steps: Vec<StepResult>) -> (Vec<usize>, Vec<String>) {
-            let llm = ScriptedLlm::new(steps);
-            agent
-                .prompt(llm.as_ref(), "work", &CancellationToken::new())
-                .await
-                .unwrap();
-            let messages = llm.messages.lock().unwrap();
-            let counts: Vec<usize> = messages
-                .iter()
-                .map(|request| {
-                    request
-                        .iter()
-                        .map(|m| m.text_content().matches(MARKER).count())
-                        .sum()
-                })
-                .collect();
-            let at: Vec<usize> = (1..counts.len())
-                .filter(|&i| counts[i] > counts[i - 1])
-                .map(|i| i + 1)
-                .collect();
-            let texts = at
-                .iter()
-                .map(|&n| {
-                    messages[n - 1]
-                        .iter()
-                        .rev()
-                        .map(Message::text_content)
-                        .find(|t| t.contains(MARKER))
-                        .unwrap()
-                })
-                .collect();
-            (at, texts)
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        let mut steps = vec![todo("add", serde_json::json!({ "description": "a" }))];
-        steps.extend((0..11).map(quiet));
-        steps.push(todo("add", serde_json::json!({ "description": "b" })));
-        steps.extend((11..21).map(quiet));
-        steps.push(todo("done", serde_json::json!({ "id": 0 })));
-        steps.push(todo("done", serde_json::json!({ "id": 1 })));
-        steps.extend((21..32).map(quiet));
-        let mut agent = Agent::new(temp.path().to_path_buf(), "sys")
-            .with_permission_mode(PermissionMode::BypassPermissions);
-        let (at, texts) = reminded(&mut agent, steps).await;
-        // The second item comes in response 13, the ten quiet steps after it
-        // in responses 14 to 23.
-        assert_eq!(
-            at,
-            [12, 24],
-            "ten quiet steps after the first item, ten after the second; none once all are done"
-        );
-        assert!(
-            texts[0].contains("in the last 10 steps (0/1 done)"),
-            "{}",
-            texts[0]
-        );
-        assert!(texts[1].contains("[ ] 0: a\n[ ] 1: b"), "{}", texts[1]);
-
-        let quiet_turn: Vec<StepResult> =
-            std::iter::once(todo("add", serde_json::json!({ "description": "a" })))
-                .chain((0..22).map(quiet))
-                .collect();
-        let again = tempfile::tempdir().unwrap();
-        let mut agent = Agent::new(again.path().to_path_buf(), "sys")
-            .with_permission_mode(PermissionMode::BypassPermissions);
-        assert_eq!(
-            reminded(&mut agent, quiet_turn.clone()).await.0,
-            [12, 22],
-            "a reminder repeats ten steps after the last"
-        );
-
-        let sub = tempfile::tempdir().unwrap();
-        let mut subagent = Agent::new(sub.path().to_path_buf(), "sys")
-            .with_permission_mode(PermissionMode::BypassPermissions);
-        subagent.tool_ctx.depth = 1;
-        assert!(
-            reminded(&mut subagent, quiet_turn).await.0.is_empty(),
-            "a sub-agent is never reminded"
         );
     }
 
@@ -6519,9 +6505,11 @@ mod tests {
         let submitted = payloads("submitted");
         assert_eq!(submitted.len(), 1, "{submitted:?}");
         assert_eq!(submitted[0]["prompt"], "typed by the user");
+        assert_eq!(submitted[0]["agent_id"], "main");
         let origins: Vec<(String, Option<String>)> = payloads("started")
             .iter()
             .map(|p| {
+                assert_eq!(p["agent_id"], "main");
                 (
                     p["origin_kind"].as_str().unwrap().to_string(),
                     p["origin_name"].as_str().map(str::to_string),
@@ -6542,6 +6530,57 @@ mod tests {
         let cron_turns = payloads("cron-turns");
         assert_eq!(cron_turns.len(), 1, "{cron_turns:?}");
         assert_eq!(cron_turns[0]["prompt"], "<cron-fire jobId=\"0123abcd\">");
+    }
+
+    /// A sub-agent's agent-scoped hook events carry its own `agent_id`, where
+    /// the session's own agent is `"main"`; a session-level event carries none.
+    #[tokio::test]
+    async fn a_sub_agents_hooks_carry_its_agent_id() {
+        use crate::user_hooks::UserHookEvent::{SessionStart, TurnStarted};
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("hook.log");
+        let hooks = test_hooks(
+            temp.path(),
+            vec![
+                hook_rule(TurnStarted, &format!("cat >> '{}'", log.display())),
+                hook_rule(SessionStart, &format!("cat >> '{}'", log.display())),
+            ],
+        );
+        let parent =
+            Agent::new(temp.path().to_path_buf(), "sys").with_user_hooks(Some(Arc::clone(&hooks)));
+        let llm = ScriptedLlm::new(vec![]);
+        let mut child = Agent::spawn_child(&parent.tool_ctx, "sub", None);
+        child.name_subagent(Some("sub-7".to_string()));
+        child
+            .prompt(llm.as_ref(), "work", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let payloads: Vec<serde_json::Value> =
+            serde_json::Deserializer::from_str(&std::fs::read_to_string(&log).unwrap())
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+        let started = payloads
+            .iter()
+            .find(|p| p["hook_event_name"] == "TurnStarted")
+            .expect("the child's turn started hook");
+        assert_eq!(started["agent_id"], "sub-7");
+
+        // A session-level event fires without an agent_id, whichever agent
+        // caused it.
+        let fields = serde_json::Map::new();
+        hooks.fire(SessionStart, "startup", fields).await;
+        let payloads: Vec<serde_json::Value> =
+            serde_json::Deserializer::from_str(&std::fs::read_to_string(&log).unwrap())
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+        let start = payloads
+            .iter()
+            .find(|p| p["hook_event_name"] == "SessionStart")
+            .expect("the session start hook");
+        assert!(start.get("agent_id").is_none(), "{start}");
     }
 
     /// A blocking UserPromptSubmit hook skips the model call entirely.

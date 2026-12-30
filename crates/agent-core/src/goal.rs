@@ -187,6 +187,15 @@ impl GoalManager {
         Ok(refusals)
     }
 
+    /// The most recently created goal, whatever state it is in.
+    pub fn latest_goal(&self) -> Option<&Goal> {
+        self.goals.values().max_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.goal_id.cmp(&b.goal_id))
+        })
+    }
+
     /// Return the active goal, if any.
     pub fn active_goal(&self) -> Option<&Goal> {
         self.goals.values().find(|g| g.status == GoalStatus::Active)

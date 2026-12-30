@@ -59,6 +59,12 @@ const CALIBRATION_BOUNDS: (f64, f64) = (0.5, 3.0);
 /// How far one report moves the learned ratio once there is one.
 const CALIBRATION_WEIGHT: f64 = 0.3;
 
+/// The smallest and largest fraction of the window `compaction_threshold`
+/// takes: half the window is what a compaction leaves behind (the block
+/// threshold), and just below the whole window is where nothing would compact
+/// in time.
+const COMPACTION_THRESHOLD_BOUNDS: (f64, f64) = (0.5, 0.99);
+
 /// Token-budget configuration for a conversation.
 #[derive(Debug, Clone, Copy)]
 pub struct ContextBudget {
@@ -86,10 +92,40 @@ impl ContextBudget {
     /// at 786,432 tokens, as DeepSeek's own guides configure.
     #[must_use]
     pub fn reserving_output(max_tokens: u64, reservation: Option<u64>) -> Self {
+        Self::with_threshold_ratio(max_tokens, reservation, None)
+    }
+
+    /// [`Self::reserving_output`], with the fraction of the window at which
+    /// compaction starts set by the settings (`compaction_threshold`): a ratio
+    /// within 0.50–0.99 of `max_tokens`; `None`, or a value outside, keeps the
+    /// default 90 %. The model's output reservation still caps the threshold,
+    /// and it never falls below the block threshold it compacts to.
+    #[must_use]
+    pub fn with_threshold_ratio(
+        max_tokens: u64,
+        reservation: Option<u64>,
+        ratio: Option<f64>,
+    ) -> Self {
         let block_threshold = max_tokens.saturating_mul(5).saturating_div(10);
-        let ninety_percent = max_tokens.saturating_mul(9).saturating_div(10);
-        let proactive_threshold = reservation.map_or(ninety_percent, |reserved| {
-            ninety_percent
+        let default_threshold = max_tokens.saturating_mul(9).saturating_div(10);
+        let threshold = ratio
+            .filter(|ratio| {
+                ratio.is_finite()
+                    && (COMPACTION_THRESHOLD_BOUNDS.0..=COMPACTION_THRESHOLD_BOUNDS.1)
+                        .contains(ratio)
+            })
+            .map_or(default_threshold, |ratio| {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss
+                )]
+                {
+                    (max_tokens as f64 * ratio) as u64
+                }
+            });
+        let proactive_threshold = reservation.map_or(threshold, |reserved| {
+            threshold
                 .min(max_tokens.saturating_sub(reserved))
                 .max(block_threshold)
         });
@@ -307,17 +343,6 @@ impl ContextMemory {
 
     pub fn add_user_message(&mut self, text: impl Into<String>) {
         self.push(Message::user(text));
-    }
-
-    /// The assistant steps after the newest message `marks` matches: all of
-    /// them when none does.
-    pub fn steps_since(&self, marks: impl Fn(&Message) -> bool) -> usize {
-        self.messages
-            .iter()
-            .rev()
-            .take_while(|message| !marks(message))
-            .filter(|message| message.role == Role::Assistant)
-            .count()
     }
 
     /// The conversation's first exchange: the first prompt the user wrote,
@@ -707,6 +732,15 @@ impl ContextMemory {
         estimated: u64,
     ) -> Option<crate::cache_watch::CacheNotice> {
         self.cache_watch.observe(usage, estimated)
+    }
+
+    /// How long ago the conversation's last request was sent, and its prompt
+    /// in tokens, when its reply reported usage: what the front-ends' cache
+    /// expiry notice and idle compaction judge
+    /// ([`crate::cache_watch::expiry_notice`]).
+    #[must_use]
+    pub fn last_request(&self) -> Option<(std::time::Duration, u64)> {
+        self.cache_watch.last_request()
     }
 
     /// The ratio of the model's count to Rusta's estimate, once a reply has
@@ -1614,21 +1648,6 @@ mod tests {
         );
     }
 
-    /// The steps after the newest message a marker matches, or all of them.
-    #[test]
-    fn steps_are_counted_since_the_newest_match() {
-        let mut ctx = ContextMemory::new("system", 10_000);
-        ctx.add_user_message("start");
-        ctx.add_assistant_text("one");
-        ctx.add_user_message("mark");
-        ctx.add_assistant_text("two");
-        ctx.add_assistant_text("three");
-        let marked = |m: &Message| m.text_content() == "mark";
-        assert_eq!(ctx.steps_since(marked), 2);
-        assert_eq!(ctx.steps_since(|_| false), 3);
-        assert_eq!(ctx.steps_since(|m| m.text_content() == "three"), 0);
-    }
-
     /// The date is announced once per day; a compaction or a clear that drops
     /// the reminder leads to a new one, and a replayed history keeps its own.
     #[test]
@@ -1825,6 +1844,31 @@ mod tests {
         assert_eq!(
             ContextBudget::reserving_output(1000, None).proactive_threshold(),
             900
+        );
+    }
+
+    /// `compaction_threshold` sets the fraction of the window at which
+    /// compaction starts: within 0.50–0.99, a value outside and no value keep
+    /// the default 90 %, and the model's output reservation still caps it.
+    #[test]
+    fn a_compaction_threshold_sets_the_proactive_trigger() {
+        let at = |ratio| ContextBudget::with_threshold_ratio(1000, None, ratio);
+        assert_eq!(at(Some(0.75)).proactive_threshold(), 750);
+        assert_eq!(at(Some(0.5)).proactive_threshold(), 500);
+        assert_eq!(at(Some(0.99)).proactive_threshold(), 990);
+        assert_eq!(at(None).proactive_threshold(), 900);
+        assert_eq!(at(Some(0.49)).proactive_threshold(), 900);
+        assert_eq!(at(Some(1.0)).proactive_threshold(), 900);
+        assert_eq!(at(Some(f64::NAN)).proactive_threshold(), 900);
+        // The reservation still lowers the threshold, and never below the
+        // block threshold.
+        assert_eq!(
+            ContextBudget::with_threshold_ratio(1000, Some(400), Some(0.8)).proactive_threshold(),
+            600
+        );
+        assert_eq!(
+            ContextBudget::with_threshold_ratio(1000, Some(900), Some(0.8)).proactive_threshold(),
+            500
         );
     }
 

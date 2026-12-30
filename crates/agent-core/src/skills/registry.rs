@@ -52,11 +52,36 @@ impl SkillRegistry {
             let content = std::fs::read_to_string(&path)
                 .map_err(|e| AgentError::Config(format!("failed to read skill {path:?}: {e}")))?;
             let name = path.file_stem().map(|s| s.to_string_lossy().to_string());
-            let skill = parse_skill(name.as_deref(), &content)
+            let mut skill = parse_skill(name.as_deref(), &content)
                 .map_err(|e| AgentError::Config(format!("failed to parse skill {path:?}: {e}")))?;
+            skill.path = Some(path);
             self.register(skill);
         }
         Ok(())
+    }
+
+    /// Drop the skills the `[[skills.config]]` switches turn off. The switches
+    /// are applied in order, so of several matching one skill the last decides
+    /// ([`crate::skills::SkillSwitch`]).
+    pub fn apply_switches(&mut self, switches: &[crate::skills::SkillSwitch]) {
+        if switches.is_empty() {
+            return;
+        }
+        let off: Vec<String> = self
+            .skills
+            .values()
+            .filter(|skill| {
+                switches
+                    .iter()
+                    .rev()
+                    .find(|switch| switch.matches(skill))
+                    .is_some_and(|switch| !switch.enabled)
+            })
+            .map(|skill| skill.name.clone())
+            .collect();
+        for name in off {
+            self.skills.remove(&name);
+        }
     }
 
     /// Load skills from multiple directories, with later directories taking
@@ -135,5 +160,57 @@ mod tests {
         let registry =
             SkillRegistry::load_dirs(&[PathBuf::from("/does/not/exist/skills")]).unwrap();
         assert!(registry.list().is_empty());
+    }
+
+    /// `[[skills.config]]` rules switch skills off by name (without case) or
+    /// by the file they were read from; of several rules matching one skill
+    /// the last decides, so `enabled = true` turns an earlier switch back on.
+    #[test]
+    fn switches_disable_skills_by_name_or_path() {
+        use crate::skills::SkillSwitch;
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["review", "deploy"] {
+            let path = dir.path().join(format!("{name}.md"));
+            std::fs::write(&path, format!("---\nname: {name}\n---\n{name} it")).unwrap();
+        }
+        let load = || SkillRegistry::load_dirs(&[dir.path().to_path_buf()]).unwrap();
+
+        let mut registry = load();
+        registry.apply_switches(&[
+            SkillSwitch {
+                name: Some("REVIEW".to_string()),
+                path: None,
+                enabled: false,
+            },
+            SkillSwitch {
+                name: Some("review".to_string()),
+                path: None,
+                enabled: true,
+            },
+        ]);
+        assert!(
+            registry.get("review").is_some(),
+            "the last matching rule wins"
+        );
+        assert_eq!(registry.list(), ["deploy", "review"]);
+
+        registry.apply_switches(&[SkillSwitch {
+            name: Some("Review".to_string()),
+            path: None,
+            enabled: false,
+        }]);
+        assert!(registry.get("review").is_none());
+        assert!(registry.get("deploy").is_some());
+
+        // By the path of the skill's file.
+        let mut registry = load();
+        registry.apply_switches(&[SkillSwitch {
+            name: None,
+            path: Some(dir.path().join("deploy.md")),
+            enabled: false,
+        }]);
+        assert!(registry.get("deploy").is_none());
+        assert!(registry.get("review").is_some());
     }
 }

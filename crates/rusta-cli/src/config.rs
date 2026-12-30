@@ -177,6 +177,10 @@ pub struct Config {
     /// Let what finished commands left running (`server &`) go on when Rusta
     /// exits, instead of ending it (default false).
     pub keep_processes_on_exit: Option<bool>,
+    /// Experimental: compact a conversation that sits idle just before its
+    /// prompt cache expires, while the cache still makes the summary cheap
+    /// (the TUI only; default false).
+    pub idle_compaction: Option<bool>,
     /// Budget for one tool result, in characters, before it is cut and the full
     /// output saved to a spill file. Defaults to 50000; `0` disables the cap.
     pub tool_output_max_chars: Option<usize>,
@@ -186,6 +190,10 @@ pub struct Config {
     /// Model requests one context compaction may make, retries and shrinks
     /// included, before it falls back to evicting old messages. Defaults to 5.
     pub compaction_max_attempts: Option<u32>,
+    /// The fraction of the context window at which proactive compaction
+    /// starts, from 0.50 to 0.99. Unset keeps 0.90, lowered where the model
+    /// reserves part of the window for its output.
+    pub compaction_threshold: Option<f64>,
     /// Raw-byte budget for one image `read_media` sends. Defaults to 262144;
     /// `0` sets no budget.
     pub image_read_byte_budget: Option<usize>,
@@ -195,6 +203,14 @@ pub struct Config {
     /// Additional directories to scan for Markdown skill files.
     #[serde(default)]
     pub skill_dirs: Vec<std::path::PathBuf>,
+    /// Global tool switches: `[tools] disabled = [...]` switches individual
+    /// tools off by name or MCP glob.
+    #[serde(default)]
+    pub tools: ToolsConfig,
+    /// Skill switches: `[[skills.config]]` turns individual skills off by name
+    /// or path.
+    #[serde(default)]
+    pub skills: SkillsConfig,
     /// Permission policy configuration.
     pub permissions: Option<PermissionsConfig>,
     /// User hooks fired on session and turn events. User config only: a
@@ -202,6 +218,24 @@ pub struct Config {
     /// cloned repository must not run code.
     #[serde(default)]
     pub hooks: Vec<agent_core::user_hooks::UserHookRule>,
+}
+
+/// Global tool switches: `[tools]`.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct ToolsConfig {
+    /// Tool names switched off: a name, or an MCP glob such as
+    /// `mcp__github__*`. A disabled tool is not offered to the model, and a
+    /// call to it is refused. `RUSTA_TOOLS_DISABLED` (or `--disabled-tools`,
+    /// comma-separated) replaces the list when set.
+    #[serde(default)]
+    pub disabled: Vec<String>,
+}
+
+/// Skill switches: `[[skills.config]]`.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct SkillsConfig {
+    #[serde(default)]
+    pub config: Vec<agent_core::skills::SkillSwitch>,
 }
 
 /// Permission policy configuration.
@@ -357,7 +391,7 @@ impl Config {
         }
         let contents = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("failed to read config {}: {e}", path.display()))?;
-        let layer: Self = toml::from_str(&contents)
+        let mut layer: Self = toml::from_str(&contents)
             .map_err(|e| anyhow::anyhow!("failed to parse config {}: {e}", path.display()))?;
         if layer.api_key.is_some() && layer.api_key_env.is_some() {
             anyhow::bail!(
@@ -369,6 +403,25 @@ impl Config {
             rule.validate().map_err(|e| {
                 anyhow::anyhow!("config {}: invalid [[hooks]] entry: {e}", path.display())
             })?;
+        }
+        if let Some(threshold) = layer.compaction_threshold
+            && !(0.5..=0.99).contains(&threshold)
+        {
+            anyhow::bail!(
+                "config {}: compaction_threshold must be between 0.50 and 0.99, got {threshold}",
+                path.display()
+            );
+        }
+        for switch in &mut layer.skills.config {
+            switch.validate().map_err(|e| {
+                anyhow::anyhow!(
+                    "config {}: invalid [[skills.config]] entry: {e}",
+                    path.display()
+                )
+            })?;
+            if let Some(skill_path) = &switch.path {
+                switch.path = Some(expand_tilde(skill_path));
+            }
         }
         if let Some((model, _)) = layer.prices.iter().find(|(_, price)| !price.is_valid()) {
             anyhow::bail!(
@@ -511,6 +564,7 @@ impl Config {
             &mut self.keep_processes_on_exit,
             higher.keep_processes_on_exit,
         );
+        overlay_opt(&mut self.idle_compaction, higher.idle_compaction);
         overlay_opt(
             &mut self.tool_output_max_chars,
             higher.tool_output_max_chars,
@@ -520,6 +574,7 @@ impl Config {
             &mut self.compaction_max_attempts,
             higher.compaction_max_attempts,
         );
+        overlay_opt(&mut self.compaction_threshold, higher.compaction_threshold);
         overlay_opt(
             &mut self.image_read_byte_budget,
             higher.image_read_byte_budget,
@@ -558,6 +613,16 @@ impl Config {
         // Every matching hook runs, so precedence does not matter; the user's
         // rules and the explicit layer's simply accumulate.
         self.hooks.extend(higher.hooks);
+
+        // Tool switches accumulate: a tool either layer disables is disabled.
+        self.tools.disabled = overlay_list(
+            std::mem::take(&mut self.tools.disabled),
+            higher.tools.disabled,
+            Clone::clone,
+        );
+        // Skill switches apply in order and the last match decides, so the
+        // higher-precedence layer's rules come last.
+        self.skills.config.extend(higher.skills.config);
     }
 
     /// Config files in **increasing** precedence order.
@@ -1282,5 +1347,69 @@ deferred = true
                 "{message}"
             );
         }
+    }
+
+    /// `[tools] disabled` and `[[skills.config]]` switch individual tools and
+    /// skills off; two layers' tool switches add up and their skill switches
+    /// keep the higher layer's rules last, where the last match decides.
+    #[test]
+    fn tool_and_skill_switches_are_read_and_layered() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let project = dir.path().join(".rusta.toml");
+        std::fs::write(
+            &user,
+            "[tools]\ndisabled = [\"WebSearch\", \"mcp__github__*\"]\n\n\
+             [[skills.config]]\nname = \"review\"\nenabled = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &project,
+            "[tools]\ndisabled = [\"bash\"]\n\n\
+             [[skills.config]]\nname = \"review\"\nenabled = true\n",
+        )
+        .unwrap();
+
+        let config = Config::load_from(&[user, project]).unwrap();
+        assert_eq!(
+            config.tools.disabled,
+            ["bash", "WebSearch", "mcp__github__*"]
+        );
+        assert_eq!(config.skills.config.len(), 2);
+        assert!(!config.skills.config[0].enabled);
+        assert!(
+            config.skills.config[1].enabled,
+            "the project rule comes last"
+        );
+        assert_eq!(config.skills.config[1].name.as_deref(), Some("review"));
+    }
+
+    /// A compaction threshold outside 0.50–0.99, and a skill switch naming
+    /// neither a name nor a path, fail the config load with the file named.
+    #[test]
+    fn invalid_switches_fail_the_config_load() {
+        for contents in [
+            "compaction_threshold = 0.4\n",
+            "compaction_threshold = 1.0\n",
+            "[[skills.config]]\nenabled = false\n",
+            "[[skills.config]]\nname = \"review\"\nenabled = false\nextra = 1\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, contents).unwrap();
+            let err = Config::load_from(&[path]).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("compaction_threshold")
+                    || message.contains("skills.config")
+                    || message.contains("unknown field"),
+                "{contents}: {message}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "compaction_threshold = 0.75\n").unwrap();
+        let config = Config::load_from(&[path]).unwrap();
+        assert_eq!(config.compaction_threshold, Some(0.75));
     }
 }

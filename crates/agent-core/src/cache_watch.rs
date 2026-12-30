@@ -55,6 +55,51 @@ impl CacheNotice {
     }
 }
 
+/// How long before an idle conversation's prompt cache expires an idle
+/// compaction starts: while the cache still makes the summary cheap.
+pub const IDLE_COMPACTION_MARGIN: Duration = Duration::from_secs(5 * 60);
+
+/// A conversation whose prompt is at least this large, in tokens, is worth an
+/// idle compaction: a smaller one costs little to send again.
+pub const IDLE_COMPACTION_MIN_PROMPT: u64 = 100_000;
+
+/// The note for the user when a session sat idle past the life of its prompt
+/// cache: the next request sends the whole conversation again and is billed
+/// nearly in full. `None` while the cache is likely still warm, and while the
+/// conversation is too small for the cache to matter
+/// ([`MIN_PROMPT_TOKENS`]).
+#[must_use]
+pub fn expiry_notice(elapsed: Duration, lifetime: Duration, prompt_tokens: u64) -> Option<String> {
+    if prompt_tokens < MIN_PROMPT_TOKENS || elapsed < lifetime {
+        return None;
+    }
+    let minutes = elapsed.as_secs() / 60;
+    let idle = if minutes >= 1 {
+        format!("{minutes} minutes")
+    } else {
+        "a while".to_string()
+    };
+    Some(format!(
+        "the provider's prompt cache expired after {idle} idle: the next request sends the \
+         whole conversation again at full price. /compact shrinks what is sent; /new starts \
+         over"
+    ))
+}
+
+/// Whether an idle conversation should be compacted now: its prompt cache is
+/// still warm — the next message would read it — and within
+/// [`IDLE_COMPACTION_MARGIN`] of expiring, and the conversation is large
+/// enough to be worth the summary ([`IDLE_COMPACTION_MIN_PROMPT`]). A cache
+/// whose life is no longer than the margin is left alone: for it there is no
+/// moment before expiry that is not right after a turn.
+#[must_use]
+pub fn idle_compaction_due(elapsed: Duration, lifetime: Duration, prompt_tokens: u64) -> bool {
+    prompt_tokens >= IDLE_COMPACTION_MIN_PROMPT
+        && lifetime > IDLE_COMPACTION_MARGIN
+        && elapsed < lifetime
+        && lifetime.saturating_sub(elapsed) <= IDLE_COMPACTION_MARGIN
+}
+
 /// The last request the watch saw.
 #[derive(Debug, Clone, Copy)]
 struct Seen {
@@ -123,6 +168,15 @@ impl CacheWatch {
     /// before, as after a switch to another model.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// How long ago the last request the watch saw was sent, and that
+    /// request's prompt in tokens, when a reply reported its usage: what
+    /// [`expiry_notice`] and [`idle_compaction_due`] judge.
+    #[must_use]
+    pub fn last_request(&self) -> Option<(Duration, u64)> {
+        let seen = self.last?;
+        Some((seen.at.elapsed(), seen.prompt))
     }
 }
 
@@ -235,5 +289,41 @@ mod tests {
         assert_eq!(watch.misses, 0);
         watch.reset();
         assert!(watch.last.is_none());
+    }
+
+    /// The expiry note and the idle-compaction check judge the idle time
+    /// since the last request: a cached conversation large enough to be worth
+    /// it, past (or about to pass) the life of its prompt cache.
+    #[test]
+    fn an_idle_cache_is_warned_about_and_compacted_before_it_expires() {
+        let minute = Duration::from_secs(60);
+        let hour = 60 * minute;
+        let big = 120_000;
+        let small = 8_000;
+
+        // The expiry note: only past the cache's life, and only for a
+        // conversation large enough to be billed for.
+        assert!(expiry_notice(hour - minute, hour, big).is_none());
+        let note = expiry_notice(hour + 12 * minute, hour, big).unwrap();
+        assert!(note.contains("prompt cache expired"), "{note}");
+        assert!(note.contains("/compact"), "{note}");
+        assert!(expiry_notice(hour + 12 * minute, hour, small).is_none());
+
+        // Idle compaction: while the cache is still warm and within the
+        // five-minute margin of ending, and only for a large conversation.
+        assert!(!idle_compaction_due(hour - 10 * minute, hour, big));
+        assert!(idle_compaction_due(hour - 3 * minute, hour, big));
+        assert!(!idle_compaction_due(hour, hour, big));
+        assert!(!idle_compaction_due(hour - 3 * minute, hour, small));
+        // A cache no longer than the margin is left alone.
+        assert!(!idle_compaction_due(minute, 5 * minute, big));
+
+        // The watch reports the last request it saw.
+        let mut watch = CacheWatch::default();
+        let start = Instant::now();
+        watch.observe_at(&usage(big, Some(big)), big, start);
+        let (elapsed, prompt) = watch.last_request().unwrap();
+        assert_eq!(prompt, big);
+        assert!(elapsed >= Duration::ZERO);
     }
 }

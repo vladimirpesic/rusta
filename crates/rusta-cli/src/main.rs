@@ -369,11 +369,10 @@ async fn main() -> anyhow::Result<()> {
     if cli.stream_json {
         agent.set_subagent_tool_event_sender(stream::json_subagent_tool_events());
     }
-    let skill_registry = Arc::new(load_skill_registry(
-        &cli.cwd,
-        &cli.additional_dirs,
-        &config.skill_dirs,
-    )?);
+    let mut skill_registry =
+        load_skill_registry(&cli.cwd, &cli.additional_dirs, &config.skill_dirs)?;
+    skill_registry.apply_switches(&config.skills.config);
+    let skill_registry = Arc::new(skill_registry);
     agent = agent.with_skill_registry(skill_registry.clone());
     if let Some(max) = cli
         .background_max_running_tasks
@@ -444,6 +443,16 @@ async fn main() -> anyhow::Result<()> {
             .or(config.compaction_max_attempts)
             .unwrap_or(0),
     );
+    agent =
+        agent.with_compaction_threshold(cli.compaction_threshold.or(config.compaction_threshold));
+    // The tools the settings switch off: `--disabled-tools` /
+    // `RUSTA_TOOLS_DISABLED` replace the config's `[tools] disabled` when set.
+    let disabled_tools: Vec<String> = if cli.disabled_tools.is_empty() {
+        config.tools.disabled.clone()
+    } else {
+        cli.disabled_tools.clone()
+    };
+    agent = agent.with_disabled_tools(&disabled_tools);
     for path in &cli.allowed_paths {
         agent = agent.with_allowed_path(path.clone());
     }
@@ -653,6 +662,7 @@ async fn main() -> anyhow::Result<()> {
         session_store,
         session_title: Arc::new(session_title::SessionTitle::new(session_title)),
         model_switch: commands::ModelSwitch::default(),
+        effort_switch: commands::EffortSwitch::default(),
     };
 
     let (user_cancel, background) = {
@@ -813,6 +823,13 @@ fn session_client(cli: &Cli) -> &'static str {
 /// The exit code of a headless run refused a session another process is
 /// writing.
 const SESSION_OCCUPIED_EXIT_CODE: i32 = 4;
+
+/// The exit code of a headless run whose latest goal ended blocked.
+const GOAL_BLOCKED_EXIT_CODE: i32 = 3;
+
+/// The exit code of a headless run whose latest goal is still active or
+/// paused when the run ends.
+const GOAL_UNFINISHED_EXIT_CODE: i32 = 6;
 
 /// The session's id: `--session`, or `default`.
 pub(crate) fn session_id(cli: &Cli) -> String {

@@ -4,11 +4,14 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{self, Cli};
-use crate::{SESSION_OCCUPIED_EXIT_CODE, commands, stream};
+use crate::{
+    GOAL_BLOCKED_EXIT_CODE, GOAL_UNFINISHED_EXIT_CODE, SESSION_OCCUPIED_EXIT_CODE, commands, stream,
+};
 
 /// A headless prompt, then the background work it left, as the headless
 /// background mode says. Returns the exit code: 1 when a turn failed or the
-/// prompt ran out of steps, 0 otherwise.
+/// prompt ran out of steps, 4 when the session is occupied, 3 when its latest
+/// goal is blocked, 6 when that goal is active or paused, and 0 otherwise.
 pub(crate) async fn run_headless(
     cli: &Cli,
     ctx: &commands::CommandContext,
@@ -17,12 +20,29 @@ pub(crate) async fn run_headless(
 ) -> i32 {
     let code = headless_turns(cli, ctx, prompt, cancel).await;
     // Let go of the printer, which ends its last line as it goes; an exit
-    // would leave it unfinished.
-    ctx.agent
-        .lock()
-        .await
-        .set_tool_event_sender(stream::silent_tool_events());
-    code
+    // would leave it unfinished, and read the goal before releasing the agent.
+    let mut agent = ctx.agent.lock().await;
+    agent.set_tool_event_sender(stream::silent_tool_events());
+    let goal = agent.goal_status();
+    drop(agent);
+    if code == 0 {
+        goal_exit_code(goal)
+    } else {
+        code
+    }
+}
+
+/// The exit code a finished headless run leaves for its latest goal: `3` when
+/// it is blocked, `6` when it is active or paused — unfinished — and `0` when
+/// it is complete or there was none. A run that failed keeps its own code.
+fn goal_exit_code(status: Option<agent_core::GoalStatus>) -> i32 {
+    match status {
+        Some(agent_core::GoalStatus::Blocked) => GOAL_BLOCKED_EXIT_CODE,
+        Some(agent_core::GoalStatus::Active | agent_core::GoalStatus::Paused) => {
+            GOAL_UNFINISHED_EXIT_CODE
+        }
+        Some(agent_core::GoalStatus::Complete) | None => 0,
+    }
 }
 
 /// The turns of [`run_headless`], which returns their exit code.
@@ -277,7 +297,7 @@ mod headless_tests {
     use lm_bridge::tool::Tool;
     use tokio_util::sync::CancellationToken;
 
-    use super::{HeadlessLimits, drive_headless_keepalive};
+    use super::{HeadlessLimits, drive_headless_keepalive, goal_exit_code};
 
     /// A model that answers every request with `done`.
     struct AnsweringLlm;
@@ -416,5 +436,41 @@ mod headless_tests {
                 .await;
 
         assert_eq!(code, 1);
+    }
+
+    /// A headless run's exit code names how its latest goal ended: `3` blocked,
+    /// `6` active or paused, and `0` complete or absent.
+    #[test]
+    fn an_unfinished_goal_leaves_its_own_exit_code() {
+        use agent_core::GoalStatus::{Active, Blocked, Complete, Paused};
+        assert_eq!(goal_exit_code(Some(Blocked)), 3);
+        assert_eq!(goal_exit_code(Some(Active)), 6);
+        assert_eq!(goal_exit_code(Some(Paused)), 6);
+        assert_eq!(goal_exit_code(Some(Complete)), 0);
+        assert_eq!(goal_exit_code(None), 0);
+    }
+
+    /// The status the exit code reads is the latest goal's, whatever state it
+    /// is in: a new goal replaces an older one in the answer.
+    #[tokio::test]
+    async fn the_exit_code_follows_the_latest_goal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::commands::CommandContext::for_test(dir.path()).await;
+        let agent = ctx.agent.lock().await;
+        assert_eq!(agent.goal_status(), None);
+        let manager = std::sync::Arc::clone(&agent.tool_ctx().goal_manager);
+        {
+            let mut manager = manager.lock().unwrap();
+            manager.create("first", None, false).unwrap();
+            manager.update(agent_core::GoalStatus::Complete).unwrap();
+            manager.create("second", None, false).unwrap();
+        }
+        assert_eq!(agent.goal_status(), Some(agent_core::GoalStatus::Active));
+        manager
+            .lock()
+            .unwrap()
+            .update(agent_core::GoalStatus::Paused)
+            .unwrap();
+        assert_eq!(agent.goal_status(), Some(agent_core::GoalStatus::Paused));
     }
 }

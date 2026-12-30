@@ -139,6 +139,8 @@ enum StreamItem {
     Compaction(bool, String),
     /// The provider's prompt cache keeps missing, described.
     Cache(String),
+    /// An idle compaction finished, described.
+    IdleCompaction(String),
 }
 
 pub struct App {
@@ -185,6 +187,9 @@ pub struct App {
     /// The user's last prompt, put back in the input when the session's
     /// lock refuses it, so Enter sends it again.
     last_prompt: Option<String>,
+    /// Whether an idle compaction already ran in this idle stretch: it runs
+    /// once per stretch, not on every tick.
+    idle_compacted: bool,
 }
 
 /// How long after an idle Ctrl+C a second one exits (the "press again to
@@ -320,6 +325,7 @@ impl App {
             should_quit: false,
             last_background_completion_count: 0,
             last_prompt: None,
+            idle_compacted: false,
         }
     }
 
@@ -405,6 +411,7 @@ impl App {
                     }
                     _ = cron_ticker.tick() => {
                         self.deliver_cron_fires().await;
+                        self.compact_if_idle_expiring().await;
                     }
                 }
             }
@@ -449,6 +456,61 @@ impl App {
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
         self.last_background_completion_count = current;
+    }
+
+    /// `idle_compaction` (experimental): a conversation that rests while its
+    /// prompt cache is still warm, and about to expire, is compacted before it
+    /// does — while the cache makes the summary cheap — so the next message
+    /// does not write the whole conversation to the cache again. Runs once per
+    /// idle stretch, in the TUI only: its ticker is what sees the idle time.
+    async fn compact_if_idle_expiring(&mut self) {
+        let enabled = self
+            .ctx
+            .cli
+            .idle_compaction
+            .or(self.ctx.config.idle_compaction)
+            .unwrap_or(false);
+        if !enabled || self.turn_active || self.idle_compacted {
+            return;
+        }
+        if self.pending_approval.is_some() || self.pending_question.is_some() {
+            return;
+        }
+        let life = commands::prompt_cache_life(&self.ctx.cli);
+        let due = {
+            let agent = self.ctx.agent.lock().await;
+            let Some((elapsed, prompt_tokens)) = agent.last_request() else {
+                return;
+            };
+            agent_core::cache_watch::idle_compaction_due(elapsed, life, prompt_tokens)
+        };
+        if !due {
+            return;
+        }
+        self.idle_compacted = true;
+        self.messages.push(ChatMessage {
+            role: ChatRole::System,
+            text: "[compaction] compacting the idle conversation before its prompt cache \
+                   expires…"
+                .to_string(),
+        });
+        self.status = "Compacting context...".into();
+        self.scroll_to_bottom();
+        let agent = self.ctx.agent.clone();
+        let llm = self.ctx.llm.clone();
+        let stream_tx = self.stream_tx.clone();
+        tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            let outcome = {
+                let mut agent = agent.lock().await;
+                agent.compact_context(llm.as_ref(), &cancel, None).await
+            };
+            let text = match outcome {
+                Ok(notice) => format!("idle compaction: {}", notice.describe()),
+                Err(e) => format!("idle compaction failed: {e}"),
+            };
+            let _ = stream_tx.send(StreamItem::IdleCompaction(text));
+        });
     }
 
     async fn handle_event(&mut self, event: Event) -> anyhow::Result<()> {
@@ -820,6 +882,7 @@ impl App {
             "queue_length".to_string(),
             serde_json::Value::from(self.queue.entries.len() as u64),
         );
+        agent_core::user_hooks::attach_agent_id(&mut fields, None);
         hooks.fire_spawned(UserHookEvent::UserPromptQueued, text, fields);
     }
 
@@ -889,12 +952,28 @@ impl App {
 
     /// Send `text` as the user's prompt.
     async fn send_prompt(&mut self, text: String) {
+        // A session that sat idle past its prompt cache's life sends the whole
+        // conversation again: say so before the request goes out.
+        let note = {
+            let agent = self.ctx.agent.lock().await;
+            commands::cache_expiry_note(&self.ctx.cli, &agent)
+        };
+        if let Some(note) = note {
+            self.messages.push(ChatMessage {
+                role: ChatRole::System,
+                text: format!("[cache] {note}"),
+            });
+            self.scroll_to_bottom();
+        }
         self.start_turn(text, PromptOrigin::User).await;
     }
 
     /// Start a turn on `text`, a prompt from `origin`.
     async fn start_turn(&mut self, text: String, origin: PromptOrigin) {
         debug_assert!(!self.turn_active, "agent lock taken while a turn runs");
+        // A new turn starts a new idle stretch: an idle compaction may run
+        // when this turn's cache is about to expire.
+        self.idle_compacted = false;
         self.last_prompt = (origin == PromptOrigin::User).then(|| text.clone());
         self.messages.push(ChatMessage {
             role: ChatRole::User,
@@ -990,6 +1069,14 @@ impl App {
                     role: ChatRole::System,
                     text: format!("[cache] {description}"),
                 });
+                self.scroll_to_bottom();
+            }
+            StreamItem::IdleCompaction(description) => {
+                self.messages.push(ChatMessage {
+                    role: ChatRole::System,
+                    text: format!("[compaction] {description}"),
+                });
+                self.status = format!("model: {}", self.ctx.llm.model_name());
                 self.scroll_to_bottom();
             }
         }

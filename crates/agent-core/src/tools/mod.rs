@@ -11,6 +11,19 @@ pub struct ToolRegistry {
     tools: Vec<Arc<dyn ExecutableTool>>,
     by_name: HashMap<String, usize>,
     dynamic_names: HashSet<String>,
+    /// The tools the settings switch off (`[tools] disabled`), as configured:
+    /// a name, or a glob such as `mcp__github__*` over names. Kept apart from
+    /// the tools so a sub-agent's registry takes the same switches on.
+    disabled: Vec<String>,
+}
+
+/// Whether `name` matches the glob `pattern`: a valid glob matches by it, and
+/// a pattern that is not a valid glob matches by its literal text.
+fn tool_name_matches(pattern: &str, name: &str) -> bool {
+    match globset::Glob::new(pattern) {
+        Ok(glob) => glob.compile_matcher().is_match(name),
+        Err(_) => pattern == name,
+    }
 }
 
 impl ToolRegistry {
@@ -19,22 +32,31 @@ impl ToolRegistry {
             tools: Vec::new(),
             by_name: HashMap::new(),
             dynamic_names: HashSet::new(),
+            disabled: Vec::new(),
         }
     }
 
     /// Register a static tool that is always advertised in the top-level
-    /// tool table. A tool registered dynamic before becomes static.
+    /// tool table. A tool registered dynamic before becomes static. A tool the
+    /// settings switch off is not registered.
     pub fn register(&mut self, tool: Arc<dyn ExecutableTool>) {
         let name = tool.tool_definition().name.clone();
+        if self.is_disabled(&name) {
+            return;
+        }
         self.dynamic_names.remove(&name);
         self.insert(name, tool);
     }
 
     /// Register a dynamic tool. Its definition is withheld from the initial
     /// tool table; the model must call `select_tools` to load it. A tool
-    /// registered static before becomes dynamic.
+    /// registered static before becomes dynamic. A tool the settings switch
+    /// off is not registered.
     pub fn register_dynamic(&mut self, tool: Arc<dyn ExecutableTool>) {
         let name = tool.tool_definition().name.clone();
+        if self.is_disabled(&name) {
+            return;
+        }
         self.dynamic_names.insert(name.clone());
         self.insert(name, tool);
     }
@@ -51,8 +73,42 @@ impl ToolRegistry {
         }
     }
 
+    /// Switch off every tool whose name the `patterns` match — a name, or a
+    /// glob such as `mcp__github__*` — and drop the matching tools already
+    /// registered. A tool that arrives later is not registered either.
+    /// Returns the names dropped.
+    pub fn set_disabled(&mut self, patterns: &[String]) -> Vec<String> {
+        self.disabled = patterns.to_vec();
+        let matched: Vec<String> = self
+            .by_name
+            .keys()
+            .filter(|name| self.is_disabled(name))
+            .cloned()
+            .collect();
+        for name in &matched {
+            self.unregister(name);
+        }
+        matched
+    }
+
+    /// The `[tools] disabled` patterns, as configured: a sub-agent's registry
+    /// takes them on as its own.
+    #[must_use]
+    pub fn disabled_patterns(&self) -> Vec<String> {
+        self.disabled.clone()
+    }
+
+    /// Whether the settings switch `name` off.
+    #[must_use]
+    pub fn is_disabled(&self, name: &str) -> bool {
+        self.disabled
+            .iter()
+            .any(|pattern| tool_name_matches(pattern, name))
+    }
+
     /// Drop every tool. A fork rebuilds its table as a copy of its caller's,
-    /// where unregistering one by one would scramble the order.
+    /// where unregistering one by one would scramble the order. The switches
+    /// stay: a tool copied in that they disable is still refused.
     pub fn clear(&mut self) {
         self.tools.clear();
         self.by_name.clear();
@@ -236,5 +292,34 @@ mod tests {
 
         assert!(registry.get("dynamic_b").is_none());
         assert!(registry.dynamic_definitions().is_empty());
+    }
+
+    /// `[tools] disabled` drops the tools it names from the registry — the
+    /// ones already there and the ones that arrive later — and a glob such as
+    /// `mcp__github__*` switches a server's tools off together.
+    #[test]
+    fn disabled_tools_are_not_registered() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(DummyTool::named("bash")));
+        registry.register(Arc::new(DummyTool::named("read_file")));
+        registry.register_dynamic(Arc::new(DummyTool::named("mcp__github__create_pr")));
+
+        let removed = registry.set_disabled(&["bash".to_string(), "mcp__github__*".to_string()]);
+        let mut removed = removed;
+        removed.sort();
+        assert_eq!(removed, ["bash", "mcp__github__create_pr"]);
+        assert!(registry.get("bash").is_none());
+        assert!(registry.get("read_file").is_some());
+        assert!(registry.is_disabled("mcp__github__list_issues"));
+        assert!(!registry.is_disabled("mcp__other__ping"));
+
+        // A tool that arrives later is refused; `clear` keeps the switches.
+        registry.register(Arc::new(DummyTool::named("bash")));
+        registry.register_dynamic(Arc::new(DummyTool::named("mcp__github__merge")));
+        assert!(registry.get("bash").is_none());
+        assert!(registry.get("mcp__github__merge").is_none());
+        assert_eq!(registry.disabled_patterns(), ["bash", "mcp__github__*"]);
+        registry.clear();
+        assert_eq!(registry.disabled_patterns(), ["bash", "mcp__github__*"]);
     }
 }

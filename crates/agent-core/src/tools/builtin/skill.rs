@@ -241,6 +241,7 @@ mod tests {
             when_to_use: None,
             disable_model_invocation: false,
             content: "Hello {{name}}".to_string(),
+            path: None,
         });
         let active = Arc::new(Mutex::new(ActiveSkills::new()));
         let tool = SkillTool::new(Arc::new(registry), active.clone());
@@ -270,6 +271,7 @@ mod tests {
             when_to_use: Some("Before a commit".to_string()),
             disable_model_invocation: false,
             content: "Review it.".to_string(),
+            path: None,
         });
         registry.register(crate::skills::Skill {
             name: "deploy".to_string(),
@@ -278,6 +280,7 @@ mod tests {
             when_to_use: None,
             disable_model_invocation: true,
             content: "Ship it.".to_string(),
+            path: None,
         });
         Arc::new(registry)
     }
@@ -340,6 +343,7 @@ mod tests {
             when_to_use: None,
             disable_model_invocation: true,
             content: "Ship it.".to_string(),
+            path: None,
         });
         assert!(!SkillTool::new(Arc::new(user_only), active).is_available(&ctx()));
     }

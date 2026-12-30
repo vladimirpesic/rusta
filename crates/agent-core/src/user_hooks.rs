@@ -523,6 +523,19 @@ impl UserHooks {
     }
 }
 
+/// Add the `agent_id` an agent-scoped event's payload carries: `"main"` for
+/// the session's own agent, or the sub-agent's own id when triggered inside a
+/// sub-agent. Each agent counts its `turn_id` and `step` independently, so
+/// `agent_id` tells concurrent agents apart within one `session_id`. The
+/// session-level events — `SessionStart`, `SessionEnd`, `SessionHeartbeat`,
+/// `SubagentStart` and `SubagentStop` — carry none.
+pub fn attach_agent_id(fields: &mut Map<String, Value>, agent_id: Option<&str>) {
+    fields.insert(
+        "agent_id".to_string(),
+        Value::String(agent_id.unwrap_or("main").to_string()),
+    );
+}
+
 /// One hook process's interpreted result.
 enum HookRun {
     /// Exit 0 (or any other non-blocking outcome): the turn continues.
@@ -1074,6 +1087,18 @@ mod tests {
         assert_eq!(payload["tool_name"], json!("Bash"));
         assert_eq!(payload["tool_input"]["command"], json!("ls"));
         let _ = std::fs::remove_file(&capture);
+    }
+
+    /// An agent-scoped event names the agent that fired it: `"main"` for the
+    /// session's own agent, the sub-agent's own id for a sub-agent.
+    #[test]
+    fn the_agent_id_is_main_or_the_sub_agents_own() {
+        let mut fields = Map::new();
+        attach_agent_id(&mut fields, None);
+        assert_eq!(fields["agent_id"], json!("main"));
+        let mut fields = Map::new();
+        attach_agent_id(&mut fields, Some("sub-1"));
+        assert_eq!(fields["agent_id"], json!("sub-1"));
     }
 
     #[test]

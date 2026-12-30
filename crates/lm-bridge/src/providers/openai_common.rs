@@ -548,19 +548,33 @@ fn zai_refusal_code(body: &str) -> Option<String> {
         .map(|code| (*code).to_string())
 }
 
-/// Moonshot signals a spent balance or token quota with an error *type* rather
-/// than a numeric code, on an HTTP 429 it shares with the retryable rate-limit
-/// and overload errors.
-fn moonshot_quota_exhausted(body: &str) -> bool {
-    error_field_is(body, "type", "exceeded_current_quota_error")
+/// OpenAI-compatible endpoints signal a spent balance or token quota with an
+/// error code or type, on an HTTP 429 they share with retryable rate limits.
+fn openai_quota_exhausted_code(body: &str) -> Option<String> {
+    ["insufficient_quota", "exceeded_current_quota_error"]
+        .into_iter()
+        .find(|code| error_code_is(body, code) || error_field_is(body, "type", code))
+        .map(str::to_string)
 }
 
-/// Whether the body reports a spent balance or allowance. Returns the vendor's
-/// code, or a stand-in for Moonshot's type-only errors.
+/// OpenAI-compatible rate-limit and overload errors, which can arrive as 401
+/// or 403 rather than 429. Structured codes distinguish them from bad keys and
+/// permissions; only these are retried.
+fn openai_transient_code(body: &str) -> bool {
+    [
+        "rate_limit_exceeded",
+        "rate_limit_reached_error",
+        "rate_limit_error",
+        "overloaded_error",
+        "engine_overloaded_error",
+    ]
+    .into_iter()
+    .any(|code| error_code_is(body, code) || error_field_is(body, "type", code))
+}
+
+/// Whether the body reports a spent balance or allowance.
 fn quota_exhausted_code(body: &str) -> Option<String> {
-    zai_quota_exhausted_code(body).or_else(|| {
-        moonshot_quota_exhausted(body).then(|| "exceeded_current_quota_error".to_string())
-    })
+    zai_quota_exhausted_code(body).or_else(|| openai_quota_exhausted_code(body))
 }
 
 #[must_use]
@@ -605,7 +619,7 @@ pub fn classify_api_error(status: reqwest::StatusCode, body: &str, retry_hint: b
     LlmError::ApiStatus {
         status,
         message: body.to_string(),
-        retry_hint,
+        retry_hint: retry_hint || openai_transient_code(body),
         // Populated by the caller via `with_retry_after` from the response
         // headers, which are not available here.
         retry_after: None,
@@ -1126,6 +1140,37 @@ mod tests {
             let err = classify_api_error(StatusCode::TOO_MANY_REQUESTS, body, false);
             assert!(err.is_retryable(), "must stay retryable: {body}");
             assert!(!err.is_fatal(), "must not be fatal: {body}");
+        }
+    }
+
+    /// A rate limit or an overload that arrives on a 401 or 403 is still
+    /// retried; a bad key or a refused permission on the same statuses is
+    /// not, however the message reads.
+    #[test]
+    fn rate_limits_on_401_or_403_are_retryable() {
+        let transient = [
+            r#"{"error":{"message":"Rate limit reached","type":"rate_limit_exceeded"}}"#,
+            r#"{"error":{"message":"RPM limit exceeded","type":"rate_limit_reached_error"}}"#,
+            r#"{"error":{"message":"too many concurrent requests","type":"engine_overloaded_error"}}"#,
+            r#"{"error":{"message":"The engine is overloaded","type":"overloaded_error"}}"#,
+            r#"{"error":{"code":"rate_limit_error","message":"slow down"}}"#,
+        ];
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            for body in transient {
+                let err = classify_api_error(status, body, false);
+                assert!(err.is_retryable(), "{status}: {body}");
+                assert!(!err.is_fatal(), "{status}: {body}");
+            }
+            let refused = [
+                r#"{"error":{"message":"Invalid Authentication","type":"invalid_authentication_error"}}"#,
+                r#"{"error":{"code":"invalid_api_key","message":"Incorrect API key provided"}}"#,
+                r#"{"error":{"message":"You do not have permission to access this model"}}"#,
+            ];
+            for body in refused {
+                let err = classify_api_error(status, body, false);
+                assert!(!err.is_retryable(), "{status}: {body}");
+                assert!(err.is_fatal(), "{status}: {body}");
+            }
         }
     }
 

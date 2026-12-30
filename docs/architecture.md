@@ -69,8 +69,8 @@ A prompt starts a turn, and a turn is a loop of model steps:
    errors it finds keep the turn going.
 
 Between steps the loop adds what the model should know: steered input from the
-TUI, a reminder for a todo list that fell behind, instruction files under
-directories the tools touched, announcements of loadable tools, changes to the
+TUI, instruction files under directories the tools touched, announcements of
+loadable tools, changes to the
 files it read or wrote that it did not make (see
 [Write safety](permissions.md#write-safety)), the language server's answers for
 files it changed that came after their results, and the completion of
@@ -130,7 +130,8 @@ on every resend, which would wedge the session. A tool call left without a
 result is answered, and duplicate tool-call ids are made unique.
 
 **Compaction.** When the next request — system prompt, tool table and
-conversation — would pass 90 % of the model's context window, Rusta compacts the
+conversation — would pass 90 % of the model's context window (or the share
+`compaction_threshold` sets, 0.50–0.99), Rusta compacts the
 conversation first instead of waiting for the provider to reject the request. A model that keeps part of its window free for output compacts
 before the conversation grows into that part: DeepSeek keeps 256K, so it
 compacts at 786,432 tokens of its 1M window. The conversation is measured as
@@ -243,7 +244,10 @@ a system message where the model takes them there, `agent_swarm` stays listed
 outside swarm mode, `/reload` replaces tools in place, and a forked sub-agent
 repeats its caller's exact prefix. A watch on the providers' cache figures says
 when a regression breaks this anyway (see
-[Usage and cost](usage.md#usage-and-cost)).
+[Usage and cost](usage.md#usage-and-cost)). When a session sat idle past the
+life of its cache, the REPL and the TUI say so before the next prompt goes out,
+and `idle_compaction` (experimental) compacts a large conversation just before
+its cache ends.
 
 **Progressive tool disclosure.** A large MCP server would crowd the tool table
 and every request with definitions the model rarely needs. Its tools are

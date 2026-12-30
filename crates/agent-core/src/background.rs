@@ -299,6 +299,10 @@ pub struct BackgroundManager {
     /// The session's user hooks, when configured: TaskStarted fires here when
     /// a task spawns and Notification when one reaches a terminal state.
     user_hooks: Arc<std::sync::Mutex<Option<Arc<crate::user_hooks::UserHooks>>>>,
+    /// The name the agent this handle belongs to answers to in those events:
+    /// `None` for the session's own agent ("main" to hooks), a sub-agent's
+    /// `agent_id` for a sub-agent (see [`BackgroundManager::set_agent_id`]).
+    agent_id: Arc<std::sync::Mutex<Option<String>>>,
     /// What finished commands left running, ended with the session; `None`
     /// leaves it running for good.
     leftovers: Option<Arc<Leftovers>>,
@@ -344,6 +348,7 @@ impl BackgroundManager {
             manager.scratch = self.scratch.clone();
         }
         *manager.user_hooks.lock_or_recover() = self.user_hooks.lock_or_recover().clone();
+        *manager.agent_id.lock_or_recover() = self.agent_id.lock_or_recover().clone();
         manager
     }
 
@@ -351,6 +356,13 @@ impl BackgroundManager {
     /// (TaskStarted) and terminal states (Notification) through them.
     pub fn set_user_hooks(&self, hooks: Arc<crate::user_hooks::UserHooks>) {
         *self.user_hooks.lock_or_recover() = Some(hooks);
+    }
+
+    /// Name the agent this handle belongs to for its hooks' payloads: `None`
+    /// (the default) is the session's own agent, `"main"` to hooks, and a
+    /// sub-agent's handle carries its own `agent_id`.
+    pub fn set_agent_id(&self, agent_id: Option<String>) {
+        *self.agent_id.lock_or_recover() = agent_id;
     }
 
     /// Create a manager with a custom data directory.
@@ -371,6 +383,7 @@ impl BackgroundManager {
             finished: Arc::new(Notify::new()),
             agent_timeout: Some(DEFAULT_AGENT_TIMEOUT),
             user_hooks: Arc::new(std::sync::Mutex::new(None)),
+            agent_id: Arc::new(std::sync::Mutex::new(None)),
             leftovers: Some(Arc::new(Leftovers::default())),
             owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
             #[cfg(test)]
@@ -379,11 +392,13 @@ impl BackgroundManager {
     }
 
     /// A handle on the same tasks for another agent (a sub-agent). Tasks it
-    /// starts report their completion to it, not to this handle's agent.
+    /// starts report their completion to it, not to this handle's agent; the
+    /// new handle starts unnamed, until [`Self::set_agent_id`] names it.
     #[must_use]
     pub fn scoped(&self) -> Self {
         Self {
             owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            agent_id: Arc::new(std::sync::Mutex::new(None)),
             ..self.clone()
         }
     }
@@ -405,6 +420,7 @@ impl BackgroundManager {
             finished: self.finished.clone(),
             max_tracked_tasks: self.max_tracked_tasks,
             user_hooks: self.user_hooks.lock_or_recover().clone(),
+            agent_id: self.agent_id.lock_or_recover().clone(),
         }
     }
 
@@ -424,6 +440,7 @@ impl BackgroundManager {
             serde_json::Value::String(description.to_string()),
         );
         fields.insert("detached".to_string(), serde_json::Value::Bool(true));
+        crate::user_hooks::attach_agent_id(&mut fields, self.agent_id.lock_or_recover().as_deref());
         hooks.fire_spawned(
             crate::user_hooks::UserHookEvent::TaskStarted,
             kind.to_string(),
@@ -1381,6 +1398,7 @@ struct Announcer {
     finished: Arc<Notify>,
     max_tracked_tasks: usize,
     user_hooks: Option<Arc<crate::user_hooks::UserHooks>>,
+    agent_id: Option<String>,
 }
 
 impl Announcer {
@@ -1431,7 +1449,7 @@ impl Announcer {
             TaskStatus::Stopped => "task.stopped",
             TaskStatus::Queued | TaskStatus::Running => return,
         };
-        let fields = [
+        let mut fields = [
             ("notification_type", notification_type.to_string()),
             ("task_id", id.to_string()),
             ("message", command),
@@ -1439,6 +1457,7 @@ impl Announcer {
         .into_iter()
         .map(|(name, value)| (name.to_string(), serde_json::Value::String(value)))
         .collect();
+        crate::user_hooks::attach_agent_id(&mut fields, self.agent_id.as_deref());
         hooks.fire_spawned(
             crate::user_hooks::UserHookEvent::Notification,
             notification_type.to_string(),

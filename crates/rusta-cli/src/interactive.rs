@@ -81,6 +81,14 @@ pub async fn run_repl(
         announce_due(&due, "ahead of this message");
         let line = prompt.as_str();
 
+        // A session that sat idle past its prompt cache's life sends the whole
+        // conversation again: say so before the request goes out.
+        if !stream_json
+            && let Some(note) = commands::cache_expiry_note(&ctx.cli, &*ctx.agent.lock().await)
+        {
+            println!("Note: {note}");
+        }
+
         let llm = ctx.llm.clone();
         {
             let mut agent = ctx.agent.lock().await;

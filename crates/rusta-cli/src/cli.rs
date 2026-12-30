@@ -227,6 +227,22 @@ pub struct Cli {
     )]
     pub keep_processes_on_exit: Option<bool>,
 
+    /// Experimental: compact a conversation that sits idle just before its
+    /// prompt cache expires — while the cache still makes the summary cheap —
+    /// so the next message does not write the whole conversation to the cache
+    /// again. Runs in the TUI only, once per idle stretch, for a conversation
+    /// of 100,000 tokens or more whose cache lives longer than the five
+    /// minutes before its end. Off by default.
+    #[arg(
+        long,
+        env = "RUSTA_IDLE_COMPACTION",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub idle_compaction: Option<bool>,
+
     /// Budget for one tool result, in characters, before it is cut to a head and
     /// a tail and the full output saved to a file the model can read back.
     /// Defaults to 50000; `0` disables the cap.
@@ -245,6 +261,19 @@ pub struct Cli {
     /// are evicted instead. Defaults to 5.
     #[arg(long, env = "RUSTA_COMPACTION_MAX_ATTEMPTS")]
     pub compaction_max_attempts: Option<u32>,
+
+    /// The fraction of the context window at which proactive compaction starts,
+    /// from 0.50 to 0.99. Unset — or a value outside the range — keeps the
+    /// default of 0.90, lowered where the model reserves part of the window
+    /// for its output.
+    #[arg(long, env = "RUSTA_COMPACTION_THRESHOLD")]
+    pub compaction_threshold: Option<f64>,
+
+    /// Tools to switch off, comma-separated: tool names, or MCP globs such as
+    /// `mcp__github__*`. A disabled tool is not offered to the model and a call
+    /// to it is refused. Replaces the config's `[tools] disabled` when set.
+    #[arg(long, env = "RUSTA_TOOLS_DISABLED", value_delimiter = ',')]
+    pub disabled_tools: Vec<String>,
 
     /// Raw-byte budget for one image `read_media` sends. Larger images are
     /// re-encoded and downsampled to fit. Defaults to 262144 (256 KiB); `0`

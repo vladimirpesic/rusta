@@ -73,6 +73,7 @@ pub fn parse_skill(name: Option<&str>, source: &str) -> Result<Skill, AgentError
         when_to_use: meta.when_to_use,
         disable_model_invocation: meta.disable_model_invocation.unwrap_or(false),
         content: body,
+        path: None,
     })
 }
 

@@ -183,6 +183,7 @@ pub async fn run_tool_call_batch(
             let mut fields = serde_json::Map::new();
             fields.insert("tool_name".to_string(), Value::String(name.clone()));
             fields.insert("tool_input".to_string(), args.clone());
+            crate::user_hooks::attach_agent_id(&mut fields, ctx.agent_id.as_deref());
             let outcome = hooks
                 .fire(crate::user_hooks::UserHookEvent::PreToolUse, &name, fields)
                 .await;
@@ -495,12 +496,13 @@ fn fire_tool_lifecycle_hook(
             crate::user_hooks::UserHookEvent::PostToolUse
         },
         name.to_string(),
-        lifecycle_fields(name, args, result),
+        lifecycle_fields(ctx.agent_id.as_deref(), name, args, result),
     );
 }
 
 /// The payload fields of PostToolUse and PostToolUseFailure.
 fn lifecycle_fields(
+    agent_id: Option<&str>,
     name: &str,
     args: &Value,
     result: &ExecutableToolResult,
@@ -514,6 +516,7 @@ fn lifecycle_fields(
     } else {
         fields.insert("tool_response".to_string(), Value::String(text));
     }
+    crate::user_hooks::attach_agent_id(&mut fields, agent_id);
     fields
 }
 
@@ -546,7 +549,7 @@ async fn after_tool_use(
         .fire(
             crate::user_hooks::UserHookEvent::PostToolUse,
             name,
-            lifecycle_fields(name, args, &result),
+            lifecycle_fields(ctx.agent_id.as_deref(), name, args, &result),
         )
         .await;
     for problem in &outcome.malformed {
@@ -595,6 +598,7 @@ fn fire_permission_hook(
     let mut fields = serde_json::Map::new();
     fields.insert("tool_name".to_string(), Value::String(name.to_string()));
     fields.insert("tool_input".to_string(), args.clone());
+    crate::user_hooks::attach_agent_id(&mut fields, ctx.agent_id.as_deref());
     let event = if request {
         crate::user_hooks::UserHookEvent::PermissionRequest
     } else {
@@ -664,6 +668,14 @@ fn prepare_tool_call(tc: ToolCall, registry: &ToolRegistry) -> PreparedToolCall 
         }
     };
     let Some(tool) = registry.get(&tc.name) else {
+        let reason = if registry.is_disabled(&tc.name) {
+            format!(
+                r#"Tool "{}" is disabled by the settings ([tools] disabled), so it was not run. Use another tool, or change the settings to switch it back on."#,
+                tc.name
+            )
+        } else {
+            format!(r#"Tool "{}" not found"#, tc.name)
+        };
         return PreparedToolCall {
             id: tc.id,
             name: tc.name.clone(),
@@ -671,7 +683,7 @@ fn prepare_tool_call(tc: ToolCall, registry: &ToolRegistry) -> PreparedToolCall 
             args,
             accesses: ToolAccesses::default(),
             loadable: false,
-            missing_reason: Some(format!(r#"Tool "{}" not found"#, tc.name)),
+            missing_reason: Some(reason),
         };
     };
 
@@ -885,6 +897,36 @@ mod tests {
             .collect();
         assert!(names.contains(&"nonexistent_tool".to_string()));
         assert!(!names.contains(&"<unknown>".to_string()));
+    }
+
+    /// A tool the settings switch off refuses a call to it with the setting
+    /// named, rather than "not found".
+    #[tokio::test]
+    async fn a_disabled_tool_refuses_its_call() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(BashTool::new()));
+        registry.set_disabled(&["bash".to_string()]);
+        let registry = Arc::new(Mutex::new(registry));
+        let ctx = test_ctx();
+        let permissions =
+            crate::permissions::PermissionEngine::new(PermissionMode::BypassPermissions);
+        let cancel = CancellationToken::new();
+        let calls = vec![ToolCall::new("tc-1", "bash").with_arguments(r#"{"command":"echo hi"}"#)];
+        let mut dedup = ToolCallDeduplicator::new();
+        let outcome = run_tool_call_batch(
+            calls,
+            registry,
+            &ctx,
+            &permissions,
+            &cancel,
+            None,
+            &mut dedup,
+        )
+        .await
+        .unwrap();
+        let text = outcome.messages[0].text_content();
+        assert!(text.contains("disabled by the settings"), "{text}");
+        assert!(text.contains("bash"), "{text}");
     }
 
     /// A tool whose schema requires `entity_name` and that takes `name` for

@@ -11,6 +11,7 @@ use lm_bridge::{
 use tokio_util::sync::CancellationToken;
 
 use crate::completion_budget;
+use crate::sync::LockExt;
 
 use super::types::StepResult;
 
@@ -241,7 +242,9 @@ pub struct ProviderLlm {
     top_p: Option<f32>,
     thinking: Option<ThinkingConfig>,
     prompt_cache_key: Option<String>,
-    reasoning_effort: Option<String>,
+    /// Shared so `/effort` can change it mid-session: the next request asks
+    /// at the new level.
+    reasoning_effort: std::sync::Mutex<Option<String>>,
     thinking_keep: Option<bool>,
     max_tokens: Option<u32>,
     prompt_cache_ttl: Option<lm_bridge::provider::PromptCacheTtl>,
@@ -256,7 +259,7 @@ impl ProviderLlm {
             top_p: None,
             thinking: None,
             prompt_cache_key: None,
-            reasoning_effort: None,
+            reasoning_effort: std::sync::Mutex::new(None),
             thinking_keep: None,
             max_tokens: None,
             prompt_cache_ttl: None,
@@ -292,9 +295,22 @@ impl ProviderLlm {
     /// Set the reasoning-effort level: `none`, `minimal`, `low`, `medium`,
     /// `high`, `xhigh`, or `max`. Providers drop it for models that do not
     /// accept it.
-    pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
-        self.reasoning_effort = Some(effort.into());
+    pub fn with_reasoning_effort(self, effort: impl Into<String>) -> Self {
+        *self.reasoning_effort.lock_or_recover() = Some(effort.into());
         self
+    }
+
+    /// Change the reasoning-effort level mid-session (`/effort`): the next
+    /// request asks at the new level. `None` goes back to the model's own
+    /// default.
+    pub fn set_reasoning_effort(&self, effort: Option<String>) {
+        *self.reasoning_effort.lock_or_recover() = effort;
+    }
+
+    /// The reasoning-effort level the next request will ask at.
+    #[must_use]
+    pub fn reasoning_effort(&self) -> Option<String> {
+        self.reasoning_effort.lock_or_recover().clone()
     }
 
     /// Set whether to keep reasoning/thinking content in the response.
@@ -424,7 +440,7 @@ impl ProviderLlm {
             top_p: self.top_p,
             thinking: self.thinking.clone(),
             prompt_cache_key: self.prompt_cache_key.clone(),
-            reasoning_effort: self.reasoning_effort.clone(),
+            reasoning_effort: self.reasoning_effort.lock_or_recover().clone(),
             thinking_keep: self.thinking_keep.or_else(env_thinking_keep),
             max_tokens: max_tokens_override.or(self.max_tokens),
             prompt_cache_ttl: self.prompt_cache_ttl,

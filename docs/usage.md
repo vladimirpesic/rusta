@@ -79,8 +79,11 @@ taking turns while goals, scheduled prompts or their notifications are pending,
 once. `--headless-wait-ceiling-s` and `--headless-max-turns` bound it.
 
 **Exit status.** `0` on success; `1` when the prompt failed or a turn ran out of
-steps (after the model's handoff); `4` when another process is writing the
-session (see [Sessions](#sessions)).
+steps (after the model's handoff); `3` when the session's latest goal ended
+blocked; `4` when another process is writing the session (see
+[Sessions](#sessions)); `6` when that goal is still active or paused as the run
+ends. A failed run keeps its own code (`1`, or `4` for an occupied session)
+whatever its goal's state.
 
 **Terminal output.** What headless and REPL runs print to a terminal has its
 control sequences stripped: the model's answer and thinking, tool-call lines,
@@ -173,6 +176,7 @@ What `/new`, `/clear` and `/undo` do is recorded at once, so a resume brings
 back neither the old conversation nor the turns undone.
 | `/compact [<instruction>]` | Summarize the conversation now; the instruction is a focus hint for the summary |
 | `/model [<id>]` | Switch model, or list the provider's models and mark the one in use. For Kimi and DeepSeek the list is the live one |
+| `/effort [<level>]` | Show the reasoning effort, or change it: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. In a session that has begun the change waits for confirmation — changing effort invalidates the prompt cache — and the same `/effort <level>` again makes it |
 | `/provider <name>` | Switch provider |
 | `/provider refresh [<name>]` | Fetch the provider's model list now rather than within a day; the session takes it at once. The reply names the models added and removed, and warns when the model in use is gone |
 | `/permission <mode>`, `/auto`, `/yolo` | Change the permission mode (`/auto` is `accept_edits`, `/yolo` is `bypass_permissions`) |
@@ -310,6 +314,16 @@ REPL, the TUI and on stderr in headless mode, `cache_missing` with
 judge are passed over: small ones (under 16,384 tokens), the first after a pause
 of five minutes or more, and one smaller than the one before, as after a
 compaction.
+
+**When the cache has expired.** A conversation that sat idle past the life of
+its prompt cache — an hour when the session asks for `1h` (`--prompt-cache-ttl`,
+or an interactive session by default), five minutes otherwise — is sent again
+whole, and billed nearly in full. The REPL and the TUI say so before the prompt
+goes out, when the conversation is large enough for the cache to matter (16,384
+tokens or more): `/compact` shrinks what is sent, and `/new` starts over. With
+`idle_compaction` (experimental, TUI only) a conversation of 100,000 tokens or
+more is instead compacted once it has rested within five minutes of its cache's
+end, while the cache still makes the summary cheap.
 
 **What the account has left.** `/usage` then reads the account behind the
 session's key, which costs no tokens:

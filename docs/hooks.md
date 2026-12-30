@@ -24,6 +24,7 @@ payload on stdin:
   "session_title": "Fix the login page",
   "client_type": "rusta_cli",
   "cwd": "/path/to/project",
+  "agent_id": "main",
   "tool_name": "bash",
   "tool_input": { "command": "rm -rf build" }
 }
@@ -31,6 +32,14 @@ payload on stdin:
 
 `session_title` is the session's title as it stands, empty while it has none: one
 on record, one set with `/title`, or one made after a turn.
+
+Events an agent triggers — such as `PreToolUse`, `PostToolUse`, `TurnStarted`
+and `Stop` — also carry `agent_id`: `"main"` for the session's own agent, or the
+sub-agent's own ID when triggered inside a sub-agent. Each agent counts
+`turn_id` and `step` independently, so `agent_id` tells concurrent agents apart
+within one `session_id`. The session-level events — `SessionStart`,
+`SessionEnd`, `SessionHeartbeat`, `SubagentStart` and `SubagentStop` — carry
+none.
 
 The command inherits Rusta's environment without the variables Rusta reads its
 keys from (see [Keys stay with Rusta](permissions.md#keys-stay-with-rusta)).

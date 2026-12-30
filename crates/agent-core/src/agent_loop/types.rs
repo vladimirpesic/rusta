@@ -372,6 +372,10 @@ pub struct ExecutableToolContext {
     /// How many sub-agent spawns deep this agent is. `0` is the session's own
     /// agent; a sub-agent it spawns runs at `1`, and so on.
     pub depth: usize,
+    /// The name this agent answers to in its hooks' payloads: `None` for the
+    /// session's own agent, which hooks see as `"main"`, and the sub-agent's
+    /// `agent_id` for a sub-agent ([`crate::Agent::name_subagent`]).
+    pub agent_id: Option<String>,
     /// Tokens spent by model requests other than the steps of the session's
     /// own agent — its sub-agents' steps, the goal judge's checks — that no
     /// turn of the session's agent has reported yet. Shared by the whole tree
@@ -409,6 +413,11 @@ pub struct ExecutableToolContext {
     /// Model requests one context compaction may make, retries and shrinks
     /// included. Sub-agents inherit it.
     pub compaction_max_attempts: u32,
+    /// Fraction of the context window at which proactive compaction starts
+    /// (`compaction_threshold`): a ratio of 0.50–0.99; `None` keeps the
+    /// default 90 %, as lowered by the model's output reservation. Sub-agents
+    /// inherit it.
+    pub compaction_threshold: Option<f64>,
     /// Files and directories tools may read, but not write, beyond the allowed
     /// roots: the session's records file and blob directory, which compaction
     /// summaries point the model at. See
@@ -497,6 +506,7 @@ impl Default for ExecutableToolContext {
             fork_source: Arc::default(),
             fork_prefix_baseline: Arc::default(),
             depth: 0,
+            agent_id: None,
             unreported_usage: Arc::default(),
             usage_ledger: Arc::default(),
             diagnostics_tool: None,
@@ -505,6 +515,7 @@ impl Default for ExecutableToolContext {
             max_subagent_depth: DEFAULT_MAX_SUBAGENT_DEPTH,
             tool_output: crate::tool_output::ToolOutputPolicy::default(),
             compaction_max_attempts: crate::context::DEFAULT_COMPACTION_MAX_ATTEMPTS,
+            compaction_threshold: None,
             readable_paths: Vec::new(),
             repeat_breaker: true,
             goal_judge: true,

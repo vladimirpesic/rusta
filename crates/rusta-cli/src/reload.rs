@@ -179,6 +179,7 @@ mod tests {
             when_to_use: None,
             disable_model_invocation: false,
             content: content.to_string(),
+            path: None,
         }
     }
 

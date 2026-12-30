@@ -116,6 +116,7 @@ pub struct CommandContext {
     /// at making one for an untitled session.
     pub session_title: Arc<SessionTitle>,
     pub model_switch: ModelSwitch,
+    pub effort_switch: EffortSwitch,
 }
 
 /// What `/model` keeps between invocations: Kimi's rules for confirming a
@@ -123,6 +124,13 @@ pub struct CommandContext {
 #[derive(Clone, Default)]
 pub struct ModelSwitch {
     rules: Arc<tokio::sync::OnceCell<Option<ModelSwitchRules>>>,
+    pending: Option<String>,
+}
+
+/// What `/effort` keeps between invocations: an effort waiting for its
+/// confirmation in a session that has begun.
+#[derive(Clone, Default)]
+pub struct EffortSwitch {
     pending: Option<String>,
 }
 
@@ -161,6 +169,7 @@ impl CommandContext {
             session_store: Arc::new(Mutex::new(SessionStore::new(dir.join("sessions")).await)),
             session_title: Arc::new(SessionTitle::default()),
             model_switch: ModelSwitch::default(),
+            effort_switch: EffortSwitch::default(),
         }
     }
 }
@@ -173,6 +182,9 @@ pub enum Command {
     Model(String),
     /// Bare `/model`: list the models the provider knows.
     Models,
+    /// `/effort [<level>]`: show the session's reasoning effort and the levels
+    /// `/effort` takes, or change it.
+    Effort(Option<String>),
     Provider(String),
     /// `/provider refresh [<name>]`: the session's provider, or `name`.
     ProviderRefresh(Option<String>),
@@ -271,6 +283,14 @@ impl Command {
             "/model" => match rest.first() {
                 Some(m) => Self::Model(m.to_string()),
                 None => Self::Models,
+            },
+            "/effort" => match rest.as_slice() {
+                [] => Self::Effort(None),
+                [level] => Self::Effort(Some((*level).to_string())),
+                _ => Self::Unknown(
+                    "/effort takes one level: none, minimal, low, medium, high, xhigh or max"
+                        .to_string(),
+                ),
             },
             "/provider" => match rest.as_slice() {
                 ["refresh"] => Self::ProviderRefresh(None),
@@ -372,8 +392,10 @@ pub async fn execute(ctx: &mut CommandContext, cmd: Command) -> Result<String, S
         }
         Command::Model(model) => switch_model(ctx, model).await,
         Command::Models => Ok(list_models(&ctx.llm)),
+        Command::Effort(level) => run_effort(ctx, level).await,
         Command::Provider(provider) => {
             ctx.model_switch.pending = None;
+            ctx.effort_switch.pending = None;
             switch_model_provider(ctx, None, Some(provider)).await
         }
         Command::ProviderRefresh(provider) => refresh_provider_models(ctx, provider).await,
@@ -401,6 +423,7 @@ pub async fn execute(ctx: &mut CommandContext, cmd: Command) -> Result<String, S
         Command::Web(query) => run_web_search(ctx, query).await,
         Command::New => {
             ctx.model_switch.pending = None;
+            ctx.effort_switch.pending = None;
             let mut agent = ctx.agent.lock().await;
             agent.clear_context().await.map_err(|e| e.to_string())?;
             agent.reset_cron();
@@ -420,6 +443,7 @@ pub async fn execute(ctx: &mut CommandContext, cmd: Command) -> Result<String, S
         }
         Command::Clear => {
             ctx.model_switch.pending = None;
+            ctx.effort_switch.pending = None;
             ctx.agent
                 .lock()
                 .await
@@ -681,6 +705,95 @@ async fn switch_model(ctx: &mut CommandContext, model: String) -> Result<String,
             Ok(reply)
         }
     }
+}
+
+/// The reasoning effort levels `/effort` and `--reasoning-effort` take,
+/// lowest first.
+const EFFORT_LEVELS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// `/effort` and `/effort <level>`: show the session's reasoning effort and
+/// the levels `/effort` takes, or change it. A change in a session that has
+/// begun waits for confirmation — the effort is part of the provider's prompt
+/// cache key, so changing it invalidates the cache, and the next request is
+/// billed nearly in full — and the same `/effort <level>` again makes it.
+async fn run_effort(ctx: &mut CommandContext, level: Option<String>) -> Result<String, String> {
+    let Some(level) = level else {
+        return Ok(describe_effort(ctx));
+    };
+    let level = level.trim().to_lowercase();
+    if !EFFORT_LEVELS.contains(&level.as_str()) {
+        return Err(format!(
+            "unknown reasoning effort {level:?}: expected one of {}",
+            EFFORT_LEVELS.join(", ")
+        ));
+    }
+    let current = ctx.llm_options.reasoning_effort.clone();
+    if current.as_deref() == Some(level.as_str()) {
+        return Ok(format!("Reasoning effort is already {level}."));
+    }
+    let confirmed = ctx.effort_switch.pending.take().as_deref() == Some(level.as_str());
+    let begun = ctx.agent.lock().await.has_user_input();
+    if begun && !confirmed {
+        let from = current.as_deref().unwrap_or("the model's default");
+        ctx.effort_switch.pending = Some(level.clone());
+        return Ok(effort_confirmation(from, &level));
+    }
+    ctx.cli.reasoning_effort = Some(level.clone());
+    ctx.llm_options.reasoning_effort = Some(level.clone());
+    ctx.llm.set_reasoning_effort(Some(level.clone()));
+    Ok(format!("Reasoning effort set to {level}."))
+}
+
+/// What bare `/effort` says: the session's level, then the words a change
+/// takes — sent only to a model with an effort ladder, mapped onto its levels.
+fn describe_effort(ctx: &CommandContext) -> String {
+    let model = ctx.llm.model_name();
+    let current = match ctx.llm_options.reasoning_effort.as_deref() {
+        Some(level) => format!("Reasoning effort: {level}."),
+        None => format!("Reasoning effort: unset — {model} runs at its own default."),
+    };
+    format!(
+        "{current}\n/effort <level>: {} (sent to a model that lists effort levels, mapped onto \
+         its own ladder).",
+        EFFORT_LEVELS.join(", ")
+    )
+}
+
+/// What `/effort <level>` says in a session that has begun: the change, why it
+/// waits, and the ways on — `/new` first, `/compact` first, or the same
+/// `/effort` again.
+fn effort_confirmation(from: &str, to: &str) -> String {
+    format!(
+        "Change reasoning effort? {from} → {to}\n\
+         Switching effort mid-session invalidates the provider's prompt cache, so the next \
+         request is billed nearly in full, and a reply can change character mid-conversation.\
+         \n  /new, then /effort {to}: start a fresh conversation at it\
+         \n  /compact, then /effort {to}: compact first, to lower what is resent\
+         \n  /effort {to} again: change it as-is\
+         \nUntil then the session keeps its effort."
+    )
+}
+
+/// How long Rusta expects the provider to keep a prompt-cache entry: the TTL
+/// the session asks for, or five minutes — the shortest any of Rusta's
+/// providers keeps one ([`agent_core::cache_watch`]).
+#[must_use]
+pub(crate) fn prompt_cache_life(cli: &Cli) -> std::time::Duration {
+    use lm_bridge::provider::PromptCacheTtl;
+    match cli.cache_ttl() {
+        Some(PromptCacheTtl::OneHour) => std::time::Duration::from_secs(60 * 60),
+        Some(PromptCacheTtl::FiveMinutes) | None => std::time::Duration::from_secs(5 * 60),
+    }
+}
+
+/// The note for a prompt about to be sent when its session sat idle past the
+/// life of the provider's prompt cache, and the conversation is large enough
+/// to be billed for: the cache no longer serves it
+/// ([`agent_core::cache_watch::expiry_notice`]).
+#[must_use]
+pub(crate) fn cache_expiry_note(cli: &Cli, agent: &Agent) -> Option<String> {
+    let (elapsed, prompt_tokens) = agent.last_request()?;
+    agent_core::cache_watch::expiry_notice(elapsed, prompt_cache_life(cli), prompt_tokens)
 }
 
 /// What the account behind the session's key has left, read live from its
@@ -991,12 +1104,13 @@ async fn reload_context(ctx: &mut CommandContext) -> Result<String, String> {
     let cwd = &ctx.cli.cwd;
     let profiles = crate::registries::load_profile_registry(cwd)
         .map_err(|e| format!("failed to reload profiles: {e}"))?;
-    let skills = crate::registries::load_skill_registry(
+    let mut skills = crate::registries::load_skill_registry(
         cwd,
         &ctx.cli.additional_dirs,
         &ctx.config.skill_dirs,
     )
     .map_err(|e| format!("failed to reload skills: {e}"))?;
+    skills.apply_switches(&ctx.config.skills.config);
     let mut built = crate::system_prompt::build(
         &ctx.cli,
         &ctx.config,
@@ -1141,6 +1255,7 @@ fn help_text() -> String {
     "Slash commands:
   /yolo, /auto, /permission <mode>  — change permission mode
   /model [<id>], /provider <name>   — list models, or switch model/provider
+  /effort [<level>]                 — show or change the reasoning effort (mid-session, changed only after confirming)
   /provider refresh [<name>]        — fetch the provider's model list again and say what changed
   /sessions [id], /tasks, /mcp      — browse state
   /swarm [on|off] | <task>          — toggle swarm mode, or run one task in it
@@ -1742,6 +1857,102 @@ mod tests {
             execute(&mut ctx, Command::parse(forgets)).await.unwrap();
             assert!(ctx.model_switch.pending.is_none(), "{forgets}");
         }
+    }
+
+    /// `/effort` shows the session's effort; `/effort <level>` changes it at
+    /// once in a new session, waits for confirmation in one that has begun,
+    /// and the same command again makes the change on the live model.
+    #[tokio::test]
+    async fn effort_changes_only_after_confirming_in_a_begun_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = CommandContext::for_test(dir.path()).await;
+
+        let reply = execute(&mut ctx, Command::parse("/effort")).await.unwrap();
+        assert!(reply.contains("Reasoning effort: unset"), "{reply}");
+        assert!(
+            reply.contains("none, minimal, low, medium, high, xhigh, max"),
+            "{reply}"
+        );
+
+        // A new session changes at once.
+        let reply = execute(&mut ctx, Command::parse("/effort high"))
+            .await
+            .unwrap();
+        assert_eq!(reply, "Reasoning effort set to high.");
+        assert_eq!(ctx.llm.reasoning_effort().as_deref(), Some("high"));
+        assert_eq!(ctx.llm_options.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(ctx.cli.reasoning_effort.as_deref(), Some("high"));
+
+        let reply = execute(&mut ctx, Command::parse("/effort HIGH"))
+            .await
+            .unwrap();
+        assert_eq!(reply, "Reasoning effort is already high.");
+
+        // A begun session asks first: the effort is part of the prompt cache
+        // key, so the next request would be billed nearly in full.
+        ctx.agent.lock().await.resume(vec![
+            lm_bridge::message::Message::user("fix the login test"),
+            lm_bridge::message::Message::assistant_text("Fixed."),
+        ]);
+        let reply = execute(&mut ctx, Command::parse("/effort max"))
+            .await
+            .unwrap();
+        assert!(
+            reply.starts_with("Change reasoning effort? high → max"),
+            "{reply}"
+        );
+        assert!(reply.contains("/new, then /effort max"), "{reply}");
+        assert!(reply.contains("/compact, then /effort max"), "{reply}");
+        assert!(
+            reply.contains("/effort max again: change it as-is"),
+            "{reply}"
+        );
+        assert_eq!(
+            ctx.llm.reasoning_effort().as_deref(),
+            Some("high"),
+            "not changed yet"
+        );
+
+        let reply = execute(&mut ctx, Command::parse("/effort max"))
+            .await
+            .unwrap();
+        assert_eq!(reply, "Reasoning effort set to max.");
+        assert_eq!(ctx.llm.reasoning_effort().as_deref(), Some("max"));
+        assert_eq!(ctx.cli.reasoning_effort.as_deref(), Some("max"));
+
+        // An unknown level is refused; /new forgets a waiting change.
+        let err = execute(&mut ctx, Command::parse("/effort turbo"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("unknown reasoning effort"), "{err}");
+        execute(&mut ctx, Command::parse("/effort low"))
+            .await
+            .unwrap();
+        assert_eq!(ctx.effort_switch.pending.as_deref(), Some("low"));
+        execute(&mut ctx, Command::parse("/new")).await.unwrap();
+        assert!(ctx.effort_switch.pending.is_none());
+        assert!(matches!(
+            Command::parse("/effort low max"),
+            Command::Unknown(_)
+        ));
+    }
+
+    /// How long the prompt cache lives for the expiry warning: the TTL the
+    /// session asks for — an interactive session asks for an hour — or five
+    /// minutes where none is asked.
+    #[test]
+    fn the_prompt_cache_life_follows_the_ttl_and_the_kind_of_run() {
+        use clap::Parser;
+        let life = |args: &[&str]| super::prompt_cache_life(&Cli::parse_from(args));
+        assert_eq!(life(&["rusta"]), std::time::Duration::from_secs(60 * 60));
+        assert_eq!(
+            life(&["rusta", "-p", "hi"]),
+            std::time::Duration::from_secs(5 * 60)
+        );
+        assert_eq!(
+            life(&["rusta", "--prompt-cache-ttl", "5m"]),
+            std::time::Duration::from_secs(5 * 60)
+        );
     }
 
     /// In a new session the switch is made at once, with Kimi's note; a

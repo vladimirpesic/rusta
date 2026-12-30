@@ -277,6 +277,7 @@ pub(crate) async fn compact_context(
             "trigger".to_string(),
             serde_json::Value::String(trigger_name.to_string()),
         );
+        crate::user_hooks::attach_agent_id(&mut fields, run.tool_ctx.agent_id.as_deref());
         hooks
             .fire(
                 crate::user_hooks::UserHookEvent::PreCompact,
@@ -324,6 +325,7 @@ pub(crate) async fn compact_context(
             "trigger".to_string(),
             serde_json::Value::String(trigger_name.to_string()),
         );
+        crate::user_hooks::attach_agent_id(&mut fields, run.tool_ctx.agent_id.as_deref());
         hooks
             .fire(
                 crate::user_hooks::UserHookEvent::PostCompact,
@@ -333,38 +335,6 @@ pub(crate) async fn compact_context(
             .await;
     }
     Ok(notice)
-}
-
-/// The reminder for a todo list that fell behind its work,
-/// when one is due: for the session's own agent, while the list has items
-/// open, after [`STALE_REMINDER_STEPS`] steps without a change to it and as
-/// many since the last reminder.
-///
-/// [`STALE_REMINDER_STEPS`]: crate::todo::STALE_REMINDER_STEPS
-fn stale_todo_reminder(
-    context: &ContextMemory,
-    registry: &Mutex<ToolRegistry>,
-    tool_ctx: &ExecutableToolContext,
-) -> Option<Message> {
-    use crate::todo::{STALE_REMINDER_STEPS, changes_todo_list, is_stale_reminder};
-    use crate::tools::builtin::todo_list::TODO_LIST_TOOL_NAME;
-
-    if tool_ctx.depth > 0
-        || registry
-            .lock_or_recover()
-            .get(TODO_LIST_TOOL_NAME)
-            .is_none()
-    {
-        return None;
-    }
-    let list = tool_ctx.todo_list.lock_or_recover();
-    if list.open_count() == 0 {
-        return None;
-    }
-    let steps = context.steps_since(changes_todo_list);
-    (steps >= STALE_REMINDER_STEPS
-        && context.steps_since(is_stale_reminder) >= STALE_REMINDER_STEPS)
-        .then(|| list.stale_reminder(steps))
 }
 
 /// Run a single agent turn (possibly multiple tool-call steps).
@@ -524,9 +494,6 @@ pub async fn run_turn(
         let agents_md_reminder = tool_ctx.agents_md.lock_or_recover().take_reminder();
         if let Some(reminder) = agents_md_reminder {
             context.add_message(Message::user(reminder));
-        }
-        if let Some(reminder) = stale_todo_reminder(context, &registry, tool_ctx) {
-            context.add_message(reminder);
         }
         // Files this agent saw that changed since: it builds on the change
         // rather than on what it saw.
@@ -750,6 +717,7 @@ pub async fn run_turn(
                         "stop_hook_active".to_string(),
                         serde_json::Value::Bool(false),
                     );
+                    crate::user_hooks::attach_agent_id(&mut fields, tool_ctx.agent_id.as_deref());
                     let outcome = hooks
                         .fire(crate::user_hooks::UserHookEvent::Stop, "", fields)
                         .await;

@@ -185,6 +185,12 @@ image_read_byte_budget = 262144
 # Model requests one context compaction may make (retries and shrinks count)
 # before it falls back to evicting the oldest messages.
 compaction_max_attempts = 5
+# Fraction of the context window (0.50–0.99) at which proactive compaction
+# starts. Unset keeps 0.90, lowered where the model reserves output space.
+# compaction_threshold = 0.90
+# Experimental: compact a conversation that sits idle in the TUI just before
+# its prompt cache expires, while the cache still makes the summary cheap.
+# idle_compaction = false
 
 # Tool output (see docs/tools.md)
 # Budget for one tool result, in characters. Larger output is cut to a head and
@@ -284,6 +290,19 @@ cwd = "backend"
 name = "allow-reads"
 tool = "read_file"
 action = "allow"
+
+# Tools switched off by name, or by an MCP glob such as `mcp__github__*`: the
+# model is not offered them, and a call to one is refused. RUSTA_TOOLS_DISABLED
+# (or --disabled-tools, comma-separated) replaces the list when set.
+[tools]
+disabled = ["WebSearch"]
+
+# Skills turned off without touching their files: by name (without case), or by
+# the path of the skill's file. Of several rules matching one skill, the last
+# decides — `enabled = true` turns an earlier switch back on.
+[[skills.config]]
+name = "deploy"
+enabled = false
 ```
 
 This example is checked by the test suite: it must deserialize into Rusta's
@@ -355,6 +374,9 @@ config type.
 | `RUSTA_TOOL_OUTPUT_MAX_CHARS` | Budget for one tool result, in characters, before it is cut to a head and a tail and the full text saved to a spill file. Defaults to 50000; `0` disables the cap |
 | `RUSTA_READ_MAX_CHARS` | Ceiling on the `max_chars` one `read_file` call may ask for. Defaults to 500000; `0` removes it |
 | `RUSTA_COMPACTION_MAX_ATTEMPTS` | Model requests one context compaction may make before it falls back to evicting old messages. Defaults to 5 |
+| `RUSTA_COMPACTION_THRESHOLD` | Fraction of the context window (0.50–0.99) at which proactive compaction starts. Unset — or a value outside the range — keeps 0.90, lowered where the model reserves output space |
+| `RUSTA_TOOLS_DISABLED` | Tool names, or MCP globs such as `mcp__github__*`, switched off, comma-separated. Replaces the config's `[tools] disabled` when set |
+| `RUSTA_IDLE_COMPACTION` | Experimental: `1`/`true` lets the TUI compact a conversation that sits idle just before its prompt cache expires, while the cache still makes the summary cheap. Defaults to off |
 | `RUSTA_TEMPERATURE` | Sampling temperature. Kimi fixes it for every model it serves, so the Kimi provider does not send it; the other providers do |
 | `RUSTA_TOP_P` | Nucleus-sampling top-p. Not sent to Kimi either, for the same reason |
 | `RUSTA_THINKING` | Enable reasoning/thinking mode |

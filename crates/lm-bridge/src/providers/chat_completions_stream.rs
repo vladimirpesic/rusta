@@ -120,7 +120,11 @@ const INCOMPLETE_STREAM_MESSAGE: &str =
 ///
 /// Either way what arrived is a fragment of a reply, and running the tool calls
 /// assembled from a fragment is how a half-streamed `write_file` truncates a
-/// file. A retry re-requests the whole step.
+/// file. A retry re-requests the whole step. The one exception is a stream that
+/// has already reported its finish reason: the reply is whole, and whatever
+/// follows is only closing data (a trailing usage frame, `[DONE]`, the
+/// connection's end). A connection that dies or a frame that garbles there
+/// ends the stream quietly, with the reply kept and only the closing data lost.
 pub fn stream_chat_completions<S>(raw: S, reasoning: Arc<ReasoningDialect>) -> StreamedMessage
 where
     S: Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
@@ -132,6 +136,7 @@ where
     let completed_by_events = Arc::clone(&completed);
 
     let stream = parsed.flat_map(move |event| {
+        let finished = completed_by_events.load(Ordering::SeqCst);
         let items: Vec<Result<StreamedMessagePart, LlmError>> = match event {
             Ok(eventsource_stream::Event { data, .. }) if data.trim() == "[DONE]" => {
                 completed_by_events.store(true, Ordering::SeqCst);
@@ -148,9 +153,15 @@ where
                         }
                         parts.into_iter().map(Ok).collect()
                     }
+                    // Data after the finish reason that does not parse is
+                    // closing data lost, not a reply to retry.
+                    Err(_) if finished => Vec::new(),
                     Err(e) => vec![Err(e)],
                 }
             }
+            // The connection dying after the reply is complete costs only the
+            // closing data.
+            Err(_) if finished => Vec::new(),
             Err(e) => vec![Err(stream_error(e))],
         };
         futures::stream::iter(items)
@@ -487,6 +498,78 @@ mod tests {
             "{err:?}"
         );
         assert!(err.is_retryable());
+    }
+
+    /// A connection that dies after the finish reason landed loses only the
+    /// closing data: the reply arrives whole instead of being retried.
+    #[tokio::test]
+    async fn a_connection_dying_after_the_finish_reason_keeps_the_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            // A chunked SSE response that dies before its closing chunk.
+            let event = "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{\"content\":\"done\"}}]}\n\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n",
+                event.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+        let response = crate::http::client()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let items: Vec<_> = stream_chat_completions(
+            response.bytes_stream(),
+            Arc::new(ReasoningDialect::detecting()),
+        )
+        .stream
+        .collect()
+        .await;
+        assert!(
+            items.iter().all(Result::is_ok),
+            "the finish reason already arrived: {items:?}"
+        );
+        assert!(
+            items.iter().any(|item| matches!(
+                item,
+                Ok(StreamedMessagePart::Finish(
+                    Some(crate::provider::FinishReason::Stop),
+                    _
+                ))
+            )),
+            "{items:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, Ok(StreamedMessagePart::Content(ContentPart::Text { text })) if text == "done")),
+            "{items:?}"
+        );
+    }
+
+    /// A frame that does not parse, or an in-stream error object, after the
+    /// finish reason is closing data lost — not a reply to retry.
+    #[tokio::test]
+    async fn trailing_garbage_or_error_after_the_finish_reason_keeps_the_reply() {
+        for tail in [
+            "data: not json",
+            r#"data: {"error":{"message":"upstream closed","code":502}}"#,
+        ] {
+            let items = run(&[
+                r#"data: {"choices":[{"index":0,"finish_reason":"stop","delta":{"content":"done"}}]}"#,
+                tail,
+            ])
+            .await;
+            assert!(items.iter().all(Result::is_ok), "{tail}: {items:?}");
+        }
     }
 
     /// A structured `reasoning_details` array neither fails the chunk nor loses

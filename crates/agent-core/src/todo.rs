@@ -1,18 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use lm_bridge::message::{Message, Role};
-
-use crate::tools::builtin::todo_list::TODO_LIST_TOOL_NAME;
-
-/// Assistant steps without a change to the todo list, and since the last
-/// reminder, after which a list with items still open is reminded about.
-pub const STALE_REMINDER_STEPS: usize = 10;
-
-/// The reminder's first words, by which the conversation shows when it was
-/// last given.
-const STALE_REMINDER_MARKER: &str = "The todo list has not been updated in the last";
-
 /// Status of a single todo item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TodoStatus {
@@ -98,31 +86,6 @@ impl TodoList {
         self.items.is_empty()
     }
 
-    /// Items not done yet.
-    #[must_use]
-    pub fn open_count(&self) -> usize {
-        self.items
-            .iter()
-            .filter(|item| item.status == TodoStatus::Pending)
-            .count()
-    }
-
-    /// The reminder for a list with items still open after `steps` steps
-    /// without a change, to inject into the conversation.
-    #[must_use]
-    pub fn stale_reminder(&self, steps: usize) -> Message {
-        let done = self.items.len() - self.open_count();
-        Message::user(format!(
-            "<system-reminder>\n{STALE_REMINDER_MARKER} {steps} steps ({done}/{total} done). If \
-             an item is finished, mark it done with `todo_list` (action \"done\"); that call can \
-             go in the same response as your next tool call. If the list no longer matches the \
-             current work, clear it and add what does. If it still matches your progress, it \
-             needs no update. Never mention this reminder to the user.\n\nCurrent todo list:\n{list}\n</system-reminder>",
-            total = self.items.len(),
-            list = self.format(),
-        ))
-    }
-
     /// Format the list as human-readable text.
     #[must_use]
     pub fn format(&self) -> String {
@@ -172,28 +135,6 @@ impl TodoList {
     }
 }
 
-/// Whether `message` is an assistant step that changed the todo list: a
-/// `todo_list` call that adds, marks done or clears.
-#[must_use]
-pub fn changes_todo_list(message: &Message) -> bool {
-    message.role == Role::Assistant
-        && message.tool_calls.iter().any(|call| {
-            call.name == TODO_LIST_TOOL_NAME
-                && call
-                    .arguments
-                    .as_deref()
-                    .and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok())
-                    .and_then(|args| args.get("action")?.as_str().map(str::to_string))
-                    .is_some_and(|action| matches!(action.as_str(), "add" | "done" | "clear"))
-        })
-}
-
-/// Whether `message` carries the stale-list reminder.
-#[must_use]
-pub fn is_stale_reminder(message: &Message) -> bool {
-    message.role == Role::User && message.text_content().contains(STALE_REMINDER_MARKER)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,55 +175,6 @@ mod tests {
         let text = list.format();
         assert!(text.contains("[ ] 0: task one"));
         assert!(text.contains("[x] 1: task two"));
-    }
-
-    /// A change is an `add`, `done` or `clear` call of `todo_list`; a `list`
-    /// call, another tool or unreadable arguments are none.
-    #[test]
-    fn changes_are_the_calls_that_write_the_list() {
-        use lm_bridge::message::ToolCall;
-        let step = |name: &str, args: &str| {
-            Message::assistant_tool_calls(vec![ToolCall::new("c", name).with_arguments(args)])
-        };
-        for action in ["add", "done", "clear"] {
-            let args = format!(r#"{{"action":"{action}"}}"#);
-            assert!(
-                changes_todo_list(&step(TODO_LIST_TOOL_NAME, &args)),
-                "{action}"
-            );
-        }
-        assert!(!changes_todo_list(&step(
-            TODO_LIST_TOOL_NAME,
-            r#"{"action":"list"}"#
-        )));
-        assert!(!changes_todo_list(&step(TODO_LIST_TOOL_NAME, "not json")));
-        assert!(!changes_todo_list(&step("bash", r#"{"action":"add"}"#)));
-        assert!(!changes_todo_list(&Message::user("todo_list add")));
-    }
-
-    /// The reminder counts the steps and what is done, lists the items, and
-    /// is recognized again in the conversation.
-    #[test]
-    fn the_reminder_names_the_steps_and_the_list() {
-        let mut list = TodoList::new();
-        list.add("write tests");
-        let id = list.add("run them");
-        list.mark_done(id);
-        assert_eq!(list.open_count(), 1);
-
-        let reminder = list.stale_reminder(7);
-        let text = reminder.text_content();
-        assert!(text.starts_with("<system-reminder>\n"), "{text}");
-        assert!(
-            text.contains("has not been updated in the last 7 steps (1/2 done)"),
-            "{text}"
-        );
-        assert!(
-            text.contains("[ ] 0: write tests\n[x] 1: run them"),
-            "{text}"
-        );
-        assert!(is_stale_reminder(&reminder));
-        assert!(!is_stale_reminder(&Message::assistant_text(text)));
     }
 
     #[test]

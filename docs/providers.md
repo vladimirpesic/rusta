@@ -171,7 +171,9 @@ it as a top-level `reasoning_effort` and no `thinking` object.
     models have no off switch. These run at their lowest effort instead (`low`),
     as Kimi advises for K3.1 Pro, rather than at the configured one.
 - **Changing effort mid-session** invalidates Kimi's context cache, so pick one
-  effort per session.
+  effort per session. `/effort <level>` changes it in a session that has begun
+  only after confirmation — the same command again — offering `/new` or
+  `/compact` first; in a new session it changes at once.
 
 ### Prompt cache
 

@@ -306,10 +306,8 @@ envelope ahead of your next message. A fire never lands mid-turn.
 
 ## Todo list, goals and skills
 
-- **`todo_list`** keeps the agent's plan of work. While it has items open, the
-  session's agent is reminded of it, with the list, after ten steps without a
-  `todo_list` change, and again every ten steps until it changes; a list that still
-  matches the work needs no change.
+- **`todo_list`** keeps the agent's plan of work. It is the model's own list:
+  nothing is injected into the conversation to remind it of the list.
 - **Goals** (`create_goal`, `get_goal`, and `update_goal` / `set_goal_budget`
   once one is active) let a long task carry on across turns until it is
   completed, paused, blocked or out of its token budget. `/goal` manages them
@@ -332,7 +330,15 @@ envelope ahead of your next message. A fire never lands mid-turn.
   additional directory, the project's `.rusta/skills`, and the directories in
   `skill_dirs`, a later one winning over an earlier one of the same name. Frontmatter is read by the rules of a
   [profile file](agents.md#profiles), and a skill without a `name` takes its
-  file's.
+  file's. A skill switched off with `[[skills.config]]` in the config — by
+  `name` (without case), or by the `path` of its file, `enabled = false` — is
+  not listed and cannot be run; of several matching rules the last decides.
+- **Switching tools off.** `[tools] disabled = ["WebSearch", "mcp__github__*"]`
+  (or `RUSTA_TOOLS_DISABLED`, `--disabled-tools`) drops tools from the model's
+  table by name, or by an MCP glob, and a call to a disabled tool is refused
+  with the setting named. Sub-agents inherit the switches, and a tool that
+  joins later — an MCP server coming up — is not registered while it is
+  switched off.
 
 ## Output limits
 

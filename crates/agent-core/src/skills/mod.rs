@@ -33,6 +33,9 @@ pub struct Skill {
     pub when_to_use: Option<String>,
     pub disable_model_invocation: bool,
     pub content: String,
+    /// The file the skill was read from, when it came from one: a
+    /// `[[skills.config]]` rule can name it.
+    pub path: Option<std::path::PathBuf>,
 }
 
 impl Skill {
@@ -78,6 +81,67 @@ impl Skill {
         }
         listing
     }
+}
+
+/// One `[[skills.config]]` rule: a skill switched off — or back on — by its
+/// name or by the path of its file.
+///
+/// A rule naming a `name` matches every skill of that name, without case; one
+/// naming a `path` matches the skill read from that file; one naming both
+/// matches only when both do. Of several rules matching one skill, the last
+/// decides, so a later `enabled = true` turns an earlier off switch back on.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillSwitch {
+    /// A skill's name, matched without case.
+    pub name: Option<String>,
+    /// The path of a skill's file.
+    pub path: Option<std::path::PathBuf>,
+    /// `false` switches the skill off; `true` turns a lower rule's switch
+    /// back on.
+    pub enabled: bool,
+}
+
+impl SkillSwitch {
+    /// Check the rule names a skill: a `name` or a `path`, not neither.
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .name
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+            && self.path.is_none()
+        {
+            return Err("a [[skills.config]] rule needs a name or a path".to_string());
+        }
+        Ok(())
+    }
+
+    /// Whether this rule names `skill`.
+    fn matches(&self, skill: &Skill) -> bool {
+        let names_it = self
+            .name
+            .as_deref()
+            .is_none_or(|name| name.eq_ignore_ascii_case(&skill.name));
+        let is_its_file = self.path.as_deref().is_none_or(|rule| {
+            skill
+                .path
+                .as_deref()
+                .is_some_and(|path| same_path(rule, path))
+        });
+        (self.name.is_some() || self.path.is_some()) && names_it && is_its_file
+    }
+}
+
+/// Whether two paths name one file: as written, or once resolved against the
+/// filesystem (a symlink, or a relative path).
+fn same_path(rule: &std::path::Path, skill: &std::path::Path) -> bool {
+    if rule == skill {
+        return true;
+    }
+    matches!(
+        (std::fs::canonicalize(rule), std::fs::canonicalize(skill)),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 /// `text` within [`LISTED_DESCRIPTION_CHARS`], ending in `…` where cut.
@@ -175,6 +239,7 @@ mod tests {
             when_to_use: None,
             disable_model_invocation: false,
             content: "Hello {{name}}, welcome to {{place}}.".to_string(),
+            path: None,
         };
         let mut args = HashMap::new();
         args.insert("name".to_string(), "Ada".to_string());
@@ -191,6 +256,7 @@ mod tests {
             when_to_use: None,
             disable_model_invocation: false,
             content: "Use {{known}} and {{unknown}}.".to_string(),
+            path: None,
         };
         let mut args = HashMap::new();
         args.insert("known".to_string(), "X".to_string());
@@ -205,6 +271,7 @@ mod tests {
             when_to_use: when_to_use.map(str::to_string),
             disable_model_invocation: false,
             content: content.to_string(),
+            path: None,
         }
     }
 
