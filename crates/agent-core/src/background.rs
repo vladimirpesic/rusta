@@ -1882,11 +1882,13 @@ mod tests {
         let manager =
             BackgroundManager::with_data_dir(dir.path().to_path_buf()).with_max_tracked_tasks(2);
         let cwd = std::env::current_dir().unwrap();
-        // The task started first finishes last.
+        // The task started first finishes last. It runs in the temporary
+        // directory and looks for the gate by that bare name: written out, a
+        // Windows path's backslashes are escapes to the shell.
         let gate = dir.path().join("gate");
         let first = manager.spawn(
-            format!("until [ -e {} ]; do sleep 0.05; done", gate.display()),
-            cwd.clone(),
+            "until [ -e gate ]; do sleep 0.05; done".to_string(),
+            dir.path().to_path_buf(),
             HashMap::new(),
             None,
         );
