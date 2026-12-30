@@ -14,6 +14,7 @@ pub mod kimi_switch_rules;
 pub mod openai_common;
 pub mod openai_compat;
 pub mod reasoning_key;
+pub mod sse;
 pub mod tool_call_id;
 pub mod web_tools;
 

@@ -20,9 +20,9 @@ use super::{
         reasoning_details_text,
     },
     reasoning_key::{self, ReasoningDialect},
+    sse::{SseError, data_events},
     tool_call_id::sanitize_tool_call_id,
 };
-use eventsource_stream::{EventStreamError, Eventsource};
 use futures::StreamExt;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -129,7 +129,7 @@ pub fn stream_chat_completions<S>(raw: S, reasoning: Arc<ReasoningDialect>) -> S
 where
     S: Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
 {
-    let parsed = raw.eventsource();
+    let parsed = data_events(raw);
     let mut buffered: HashMap<Number, BufferedToolCall> = HashMap::new();
     let mut seen_indices: Vec<Number> = Vec::new();
     let completed = Arc::new(AtomicBool::new(false));
@@ -138,11 +138,11 @@ where
     let stream = parsed.flat_map(move |event| {
         let finished = completed_by_events.load(Ordering::SeqCst);
         let items: Vec<Result<StreamedMessagePart, LlmError>> = match event {
-            Ok(eventsource_stream::Event { data, .. }) if data.trim() == "[DONE]" => {
+            Ok(data) if data.trim() == "[DONE]" => {
                 completed_by_events.store(true, Ordering::SeqCst);
                 Vec::new()
             }
-            Ok(eventsource_stream::Event { data, .. }) => {
+            Ok(data) => {
                 match handle_stream_event(&data, &mut buffered, &mut seen_indices, &reasoning) {
                     Ok(parts) => {
                         if parts
@@ -187,16 +187,17 @@ where
 ///
 /// A transport failure — the connection reset, a proxy hanging up, or the idle
 /// timeout firing between chunks — is transient: the same request is likely to
-/// succeed, so it maps onto the retryable connection and timeout errors. Bytes
-/// that are not UTF-8, or not an event stream at all, will not improve on a
-/// retry and stay fatal.
-fn stream_error(error: EventStreamError<reqwest::Error>) -> LlmError {
+/// succeed, so it maps onto the retryable connection and timeout errors. A
+/// body that is not UTF-8 will not improve on a retry and stays fatal.
+fn stream_error(error: SseError<reqwest::Error>) -> LlmError {
     match error {
-        EventStreamError::Transport(e) if e.is_timeout() => LlmError::ApiTimeout,
-        EventStreamError::Transport(e) => {
+        SseError::Transport(e) if e.is_timeout() => LlmError::ApiTimeout,
+        SseError::Transport(e) => {
             LlmError::ApiConnection(format!("the response stream was interrupted: {e}"))
         }
-        other => LlmError::EventSource(other.to_string()),
+        SseError::Utf8(e) => {
+            LlmError::EventSource(format!("the response stream is not valid UTF-8: {e}"))
+        }
     }
 }
 
@@ -622,6 +623,32 @@ mod tests {
         ])
         .await;
         assert!(items.iter().all(Result::is_ok), "{items:?}");
+    }
+
+    /// A body that opens with a UTF-8 byte order mark is valid SSE and is
+    /// read: the parser this replaced panicked on one (RUSTSEC-2026-0733).
+    #[tokio::test]
+    async fn a_leading_byte_order_mark_is_skipped() {
+        let body = "\u{feff}\
+            data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n\
+            data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n\
+            data: [DONE]\n\n";
+        let bytes: Vec<Result<bytes::Bytes, reqwest::Error>> = vec![Ok(bytes::Bytes::from(body))];
+        let items: Vec<_> = stream_chat_completions(
+            futures::stream::iter(bytes),
+            Arc::new(ReasoningDialect::detecting()),
+        )
+        .stream
+        .collect()
+        .await;
+        assert!(items.iter().all(Result::is_ok), "{items:?}");
+        assert!(
+            items.iter().any(|item| matches!(
+                item,
+                Ok(StreamedMessagePart::Content(ContentPart::Text { text })) if text == "hi"
+            )),
+            "{items:?}"
+        );
     }
 
     #[tokio::test]
