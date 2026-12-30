@@ -18,12 +18,20 @@ use crate::project_context::{self, ProjectContext};
 
 const TEMPLATE: &str = include_str!("system_prompt.md");
 
+/// What a model that [delegates too
+/// readily](agent_core::Llm::delegates_too_readily) is told, beside the same
+/// rule on the `agent` tool.
+const DELEGATE_WHEN_ASKED: &str = "Do not launch sub-agents with `agent` unless the user, \
+     AGENTS.md, or a skill asks for them, or the user turned on swarm mode.";
+
 /// What the prompt is rendered from.
 pub struct PromptParts<'a> {
     pub cwd: &'a Path,
     /// A `--profile`'s prompt: the role this session plays.
     pub role: Option<&'a str>,
     pub project: &'a ProjectContext,
+    /// Whether the session's model is to launch sub-agents only when asked.
+    pub delegates_when_asked: bool,
     /// Further sections, each complete with its heading (the Devscriptor
     /// workflow).
     pub extra_sections: &'a [String],
@@ -121,7 +129,11 @@ fn fill(
         || "\nThe working directory is empty.\n".to_string(),
         |listing| format!("\nThe working directory contains:\n\n```\n{listing}\n```\n"),
     );
+    let delegation = parts
+        .delegates_when_asked
+        .then(|| format!("{DELEGATE_WHEN_ASKED}\n\n"));
     template
+        .replace("{{delegation}}", &delegation.unwrap_or_default())
         .replace(
             "{{plan_mode}}",
             &plan_mode.map_or_else(String::new, |guidance| format!("{guidance}\n\n")),
@@ -183,9 +195,16 @@ fn extra_sections(sections: &[String]) -> String {
 
 /// The session prompt for these settings: the `--profile`'s role,
 /// the Devscriptor workflow when its server is configured, and the project
-/// context. Used at startup and by `/reload`. `Err` names a profile that
-/// does not exist.
-pub fn build(cli: &Cli, config: &Config, profiles: &ProfileRegistry) -> Result<Built, String> {
+/// context. `delegates_when_asked` is the session model's
+/// ([`agent_core::Llm::delegates_too_readily`]). Used at startup, by
+/// `/reload`, and when a switch of models changes that. `Err` names a profile
+/// that does not exist.
+pub fn build(
+    cli: &Cli,
+    config: &Config,
+    profiles: &ProfileRegistry,
+    delegates_when_asked: bool,
+) -> Result<Built, String> {
     let role = match &cli.profile {
         Some(name) => Some(
             profiles
@@ -212,6 +231,7 @@ pub fn build(cli: &Cli, config: &Config, profiles: &ProfileRegistry) -> Result<B
         cwd: &cwd,
         role: role.as_deref(),
         project: &project,
+        delegates_when_asked,
         extra_sections: &extra,
     };
     let text = render(&parts);
@@ -259,6 +279,18 @@ pub struct Built {
     pub instruction_files: Vec<(PathBuf, String)>,
 }
 
+impl Built {
+    /// Give `agent` this prompt in place of its own, and its sub-agents
+    /// theirs.
+    pub fn apply(self, agent: &mut agent_core::Agent) {
+        agent.set_system_prompt(self.text);
+        agent.set_system_prompt_fingerprint(Some(self.fingerprint));
+        agent.set_subagent_prompt(Some(self.subagent_prompt));
+        agent.set_tools_reminder(self.mcp_guidance.as_ref().map(|g| g.reminder.clone()));
+        agent.set_subagent_mcp_guidance(self.mcp_guidance);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +306,7 @@ mod tests {
                 cwd: &cwd,
                 role: None,
                 project,
+                delegates_when_asked: false,
                 extra_sections: &[],
             })
         };
@@ -325,6 +358,7 @@ mod tests {
             cwd: Path::new("/work/app"),
             role: Some("You review pull requests."),
             project: &project,
+            delegates_when_asked: false,
             extra_sections: &extra,
         });
         let environment = agent_core::prompt::environment_section(Path::new("/work/app"));
@@ -342,6 +376,7 @@ mod tests {
             cwd: Path::new("/work/app"),
             role: None,
             project: &empty,
+            delegates_when_asked: false,
             extra_sections: &[],
         });
         assert!(!prompt.contains("{{"), "{prompt}");
@@ -366,6 +401,7 @@ mod tests {
             cwd: Path::new("/work/app"),
             role: Some("You review pull requests."),
             project: &project,
+            delegates_when_asked: false,
             extra_sections: &extra,
         };
         let session = render(&parts);
@@ -433,6 +469,7 @@ mod tests {
             cwd: Path::new("/work/app"),
             role: None,
             project: &project(),
+            delegates_when_asked: false,
             extra_sections: &[],
         });
         let today = chrono::Local::now().date_naive().to_string();
@@ -453,6 +490,7 @@ mod tests {
             &cli,
             &Config::default(),
             &ProfileRegistry::with_builtin_profiles(),
+            false,
         )
         .unwrap();
         assert_eq!(built.warnings.len(), 1);
@@ -479,6 +517,7 @@ mod tests {
             &cli,
             &Config::default(),
             &ProfileRegistry::with_builtin_profiles(),
+            false,
         )
         .unwrap_err();
         assert_eq!(err, "Unknown profile: nope");

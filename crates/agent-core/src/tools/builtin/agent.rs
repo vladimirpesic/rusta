@@ -19,10 +19,23 @@ use crate::{
     records::Records,
 };
 
-/// What the `agent` tool does, before the agent types it lists.
-const AGENT_DESCRIPTION: &str = "Spawn a focused subagent with an isolated context to investigate or complete a task. The subagent returns a concise text report.
+/// What the `agent` tool does.
+const PURPOSE: &str = "Spawn a focused subagent with an isolated context to investigate or complete a task. The subagent returns a concise text report.";
 
-Do not launch a subagent unless the user explicitly asks for one. Each subagent starts cold and re-derives context you already have, which costs the user time and tokens. Asking means: the user asks for a subagent, delegation, or parallel agents, or requests one of the agent types below by name (for example \"use an explore agent\"). Explicit instructions in AGENTS.md or a skill, and swarm mode when the user turned it on, also count. Nothing else does: a large or multi-part task, or a request for depth, thoroughness, research, or investigation, is not a request to launch — do that work yourself with your own tools. The agent type descriptions below only help you choose a type once launching is authorized; they never authorize it. Resuming a subagent to continue already-authorized work needs no new request.";
+/// When to launch a subagent, for a model that judges it well.
+const LAUNCH_WHEN_IT_PAYS: &str = "Launch one when it pays: for parts of the work that stand on their own and can run side by side, or for a broad search whose output you will not need again. Each subagent starts cold and re-derives context you already have, which costs the user time and tokens, so do a small task, a lookup you know how to make, or work whose details you need yourself with your own tools.";
+
+/// When to launch a subagent, for a model that
+/// [does so too readily](crate::agent_loop::Llm::delegates_too_readily).
+const LAUNCH_WHEN_ASKED: &str = "Do not launch a subagent unless the user explicitly asks for one. Each subagent starts cold and re-derives context you already have, which costs the user time and tokens. Asking means: the user asks for a subagent, delegation, or parallel agents, or requests one of the agent types below by name (for example \"use an explore agent\"). Explicit instructions in AGENTS.md or a skill, and swarm mode when the user turned it on, also count. Nothing else does: a large or multi-part task, or a request for depth, thoroughness, research, or investigation, is not a request to launch — do that work yourself with your own tools. The agent type descriptions below only help you choose a type once launching is authorized; they never authorize it. Resuming a subagent to continue already-authorized work needs no new request.";
+
+/// How to work with a subagent once it is worth launching.
+const HOW_TO_DELEGATE: &str = "Writing the prompt:
+- Say what the task is for and what you already know, with the exact paths, commands and findings: unless you `fork` it, the subagent sees nothing of this conversation.
+- For an investigation, give the question rather than the steps, which mislead once a premise is wrong.
+- Keep the understanding to yourself: when a task hinges on a file or a line, find it first and name it.
+
+The report comes to you, not to the user: pass on what they need of it. To go on with work a subagent has begun, resume that one rather than start another. While a subagent runs, leave its part to it: do not repeat its searches or finish its work yourself.";
 
 pub struct AgentTool {
     tool: Tool,
@@ -32,7 +45,7 @@ pub struct AgentTool {
 
 impl AgentTool {
     pub fn new(registry: Arc<ProfileRegistry>) -> Self {
-        Self::with_pool(registry, None, "the calling model")
+        Self::with_pool(registry, None, "the calling model", false)
     }
 
     /// Build the tool with a sub-agent model pool advertised.
@@ -41,19 +54,27 @@ impl AgentTool {
     /// a real choice rather than a magic word. With no pool the `model`
     /// parameter is omitted entirely: advertising a parameter whose only legal
     /// value is "the same as now" invites the model to reason about a decision
-    /// it does not have.
+    /// it does not have. `only_when_asked` tells the model to launch a subagent
+    /// only when the user asks for one, rather than when it pays.
     pub fn with_pool(
         registry: Arc<ProfileRegistry>,
         pool: Option<Arc<dyn ModelPool>>,
         caller_model: &str,
+        only_when_asked: bool,
     ) -> Self {
         let profile_names = registry.names().join(", ");
         let types = registry.describe_types();
-        let description = if types.is_empty() {
-            AGENT_DESCRIPTION.to_string()
+        let launch = if only_when_asked {
+            LAUNCH_WHEN_ASKED
         } else {
-            format!("{AGENT_DESCRIPTION}\n\nAvailable agent types (pass via `profile`):\n{types}")
+            LAUNCH_WHEN_IT_PAYS
         };
+        let mut description = format!("{PURPOSE}\n\n{launch}\n\n{HOW_TO_DELEGATE}");
+        if !types.is_empty() {
+            description.push_str(&format!(
+                "\n\nAvailable agent types (pass via `profile`):\n{types}"
+            ));
+        }
         let model_property = pool.as_ref().map(|p| {
             json!({
                 "type": "string",
@@ -1246,23 +1267,21 @@ mod tests {
         }
     }
 
-    /// A subagent is launched only when asked for, not for any task that
-    /// looks large. What asks is said, and that the agent types below do
-    /// not.
+    /// The model that delegates too readily is told to launch a subagent only
+    /// when asked, and what asking is; any other, when it pays.
     #[test]
-    fn the_agent_tool_launches_only_when_asked() {
-        let tool = AgentTool::new(Arc::new(ProfileRegistry::with_builtin_profiles()));
-        let description = &tool.tool_definition().description;
-        for rule in [
-            "Do not launch a subagent unless the user explicitly asks for one.",
-            "Explicit instructions in AGENTS.md or a skill, and swarm mode when the user turned it on, also count.",
-            "they never authorize it",
-        ] {
-            assert!(description.contains(rule), "{description}");
+    fn when_to_launch_follows_the_model() {
+        let registry = Arc::new(ProfileRegistry::with_builtin_profiles());
+        let description = |only_when_asked| {
+            let tool = AgentTool::with_pool(Arc::clone(&registry), None, "m", only_when_asked);
+            tool.tool_definition().description.clone()
+        };
+        let (asked, pays) = (description(true), description(false));
+        assert!(asked.contains(LAUNCH_WHEN_ASKED) && !asked.contains(LAUNCH_WHEN_IT_PAYS));
+        assert!(pays.contains(LAUNCH_WHEN_IT_PAYS) && !pays.contains(LAUNCH_WHEN_ASKED));
+        for description in [asked, pays] {
+            assert!(description.contains(HOW_TO_DELEGATE), "{description}");
         }
-        assert!(crate::swarm::EXIT_REMINDER.contains(
-            "Handle the request yourself, and launch subagents with agent only if it explicitly asks for them."
-        ));
     }
 
     /// The tool says what each agent type is for and has, after what it does.
@@ -1270,7 +1289,7 @@ mod tests {
     fn the_agent_tool_describes_the_agent_types() {
         let tool = AgentTool::new(Arc::new(ProfileRegistry::with_builtin_profiles()));
         let description = &tool.tool_definition().description;
-        assert!(description.starts_with(AGENT_DESCRIPTION), "{description}");
+        assert!(description.starts_with(PURPOSE), "{description}");
         assert!(
             description.contains("\n\nAvailable agent types (pass via `profile`):\n- coder: "),
             "{description}"

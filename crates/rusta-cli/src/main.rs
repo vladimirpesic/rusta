@@ -305,10 +305,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let profile_registry = Arc::new(load_profile_registry(&cli.cwd)?);
+    let timeouts = resolve_timeouts(&cli);
+    let provider = build_provider(&cli, timeouts)?;
     // The template, a `--profile`'s role, the Devscriptor workflow when its
     // server is configured, and the project context.
     let (system_prompt, prompt_fingerprint, subagent_prompt, mcp_guidance, instruction_files) =
-        match system_prompt::build(&cli, &config, &profile_registry) {
+        match system_prompt::build(
+            &cli,
+            &config,
+            &profile_registry,
+            provider.delegates_too_readily(),
+        ) {
             Ok(built) => {
                 for warning in &built.warnings {
                     eprintln!("warning: {warning}");
@@ -327,8 +334,6 @@ async fn main() -> anyhow::Result<()> {
             }
         };
 
-    let timeouts = resolve_timeouts(&cli);
-    let provider = build_provider(&cli, timeouts)?;
     for notice in provider_defaults::retirement_notices(
         &session_provider,
         Some(provider.model_name()),
@@ -385,7 +390,10 @@ async fn main() -> anyhow::Result<()> {
     // built-in default (100) applies when neither is set.
     // Fails fast: a pool that cannot resolve is better found before the first
     // prompt than three turns into a delegation, when nobody is watching.
-    match subagent_pool::CliModelPool::new(&config.subagent, &cli, timeouts) {
+    let pool = config
+        .subagent
+        .or_recommended(llm.provider_name(), llm.model_name());
+    match subagent_pool::CliModelPool::new(&pool, &cli, timeouts) {
         Ok(Some(pool)) => {
             use agent_core::model_pool::ModelPool;
             let aliases: Vec<&str> = pool.entries().iter().map(|e| e.alias.as_str()).collect();

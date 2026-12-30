@@ -230,6 +230,12 @@ pub trait ChatProvider: Send + Sync {
         false
     }
 
+    /// Whether the model hands work to sub-agents more readily than the work
+    /// calls for, and so is told to do it only when the user asks.
+    fn delegates_too_readily(&self) -> bool {
+        false
+    }
+
     /// Output tokens the configured model keeps free of the conversation:
     /// proactive compaction runs before the context grows into them, so a
     /// long reply still fits the window. `None`, the default, leaves the

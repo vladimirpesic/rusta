@@ -81,6 +81,9 @@ pub struct Agent {
     profile_registry: Arc<ProfileRegistry>,
     model_pool: Option<Arc<dyn crate::model_pool::ModelPool>>,
     caller_model: String,
+    /// Whether the `agent` tool says to launch a sub-agent only when asked
+    /// ([`Llm::delegates_too_readily`]).
+    delegates_when_asked: bool,
 }
 
 /// Context budget for a sub-agent whose model does not report its window.
@@ -244,6 +247,7 @@ impl Agent {
             profile_registry: builtin_profiles,
             model_pool: None,
             caller_model: "the calling model".to_string(),
+            delegates_when_asked: false,
             swarm_mode: None,
             swarm_switch,
             git_context: false,
@@ -826,10 +830,11 @@ impl Agent {
     }
 
     /// Replace the LLM reference at runtime (used by `/model` and `/provider`).
-    /// The context budget keeps free the output the new model reserves, and
-    /// with a sub-agent model pool, `agent` and `agent_swarm` name the new
-    /// model as `primary`. They are rebuilt in their places, and a new model
-    /// starts a new prompt cache anyway.
+    /// The context budget keeps free the output the new model reserves.
+    /// `agent` says when that model is to launch sub-agents, and with a
+    /// sub-agent model pool, `agent` and `agent_swarm` name it as `primary`.
+    /// They are rebuilt in their places, and a new model starts a new prompt
+    /// cache anyway.
     pub fn set_llm(&mut self, llm: Arc<dyn Llm>) {
         let model = llm.model_name().to_string();
         // Another model counts tokens its own way, and keeps its own cache.
@@ -840,9 +845,13 @@ impl Agent {
         {
             self.context.forget_model();
         }
+        let delegates_when_asked = llm.delegates_too_readily();
+        let changed = (self.model_pool.is_some() && self.caller_model != model)
+            || self.delegates_when_asked != delegates_when_asked;
+        self.delegates_when_asked = delegates_when_asked;
         self.llm = Some(llm);
         self.set_context_budget(self.context.max_tokens());
-        if self.model_pool.is_some() && self.caller_model != model {
+        if changed {
             self.caller_model = model;
             self.rebuild_subagent_tools();
         }
@@ -1347,10 +1356,19 @@ impl Agent {
         pool: Option<Arc<dyn crate::model_pool::ModelPool>>,
         caller_model: impl Into<String>,
     ) -> Self {
+        self.set_model_pool(pool, caller_model);
+        self
+    }
+
+    /// Replace the pool ([`with_model_pool`](Self::with_model_pool)).
+    pub fn set_model_pool(
+        &mut self,
+        pool: Option<Arc<dyn crate::model_pool::ModelPool>>,
+        caller_model: impl Into<String>,
+    ) {
         self.model_pool = pool;
         self.caller_model = caller_model.into();
         self.rebuild_subagent_tools();
-        self
     }
 
     /// Re-register `agent` and `agent_swarm` against the current profile
@@ -1368,6 +1386,7 @@ impl Agent {
             Arc::clone(&self.profile_registry),
             self.model_pool.clone(),
             &self.caller_model,
+            self.delegates_when_asked,
         )));
         reg.register(Arc::new(
             AgentSwarmTool::with_pool(

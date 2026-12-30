@@ -15,12 +15,19 @@ that decides its role and tools, and hands back its last message.
 
 ## When the agent delegates
 
-The agent launches a sub-agent only when asked to: by you (a sub-agent,
-delegation, parallel agents, or a type by name), by `AGENTS.md` or a skill, or by
-swarm mode you turned on. A large task, or a request for depth or research, is
-not asking, and neither are the types' descriptions, which only choose a type
-once launching is asked for. Resuming a sub-agent to go on with work already
-asked for needs no new request.
+The agent launches a sub-agent when it pays: for parts of the work that stand on
+their own and can run side by side, or for a broad search whose output it will
+not need again. Each sub-agent starts cold, so small tasks and known lookups stay
+with the agent. To have it delegate, ask for a sub-agent, for parallel agents or
+for a type by name, or say so in `AGENTS.md` or a skill; to stop it, say that, or
+set `max_subagent_depth = 0`.
+
+Kimi's K3.1 Pro delegates more readily than the work calls for, so it launches a
+sub-agent only when asked to: by you, by `AGENTS.md` or a skill, or by swarm mode
+you turned on. A large task, or a request for depth or research, is not asking,
+and neither are the types' descriptions, which only choose a type once launching
+is asked for. Resuming a sub-agent to go on with work already asked for needs no
+new request.
 
 Delegation nests one level by default: the session's agent delegates, and its
 sub-agents do the work themselves. `max_subagent_depth`
@@ -232,6 +239,7 @@ Configure a pool and `agent`/`agent_swarm` gain a `model` parameter:
 ```toml
 [subagent]
 default_model = "fast"
+rule = "When in doubt between two, take the cheaper one."   # optional
 
 [subagent.models.fast]
 model = "glm-5.3-flash"
@@ -246,8 +254,11 @@ description = "Architecture, tricky bugs, anything needing real reasoning."
 - **What `agent` lists.** Each alias, with what it is for, the default first.
   Then `primary (= <your model>)`: the calling model at its own reasoning effort.
   `primary` is reserved and always available, and names the model a `/model` or
-  `/provider` switch moved the session to. Pool entries run at their own
-  reasoning effort.
+  `/provider` switch moved the session to. The `rule`, your own words on how to
+  choose, comes last.
+- **Reasoning effort.** An entry runs at its `reasoning_effort`, or else at its
+  model's default. The session's effort is for the session's model and does not
+  reach the pool.
 - **What `agent_swarm` lists.** The same choices, on one line. They bind the
   item-spawned members; resumed members keep their own model.
 - **Unknown aliases fail the call.** Falling back would bill the flagship for
@@ -255,7 +266,16 @@ description = "Architecture, tricky bugs, anything needing real reasoning."
 - **Validation.** The pool is checked at startup, so a typo refuses to start
   rather than surprising you mid-delegation.
 
-With no `[subagent]` section the parameter is not advertised at all.
+**K3.1 Pro has a pool without a `[subagent]` section.** Kimi
+[recommends](https://platform.kimi.ai/docs/guide/kimi-k3-2-flash-quickstart) that
+K3.1 Pro plans, divides and reviews the work while K3.2 Flash sub-agents explore
+the codebase, implement changes and run tests. A session on K3.1 Pro can
+therefore choose `flash` (`k3.2-flash`, or `kimi-k3.2-flash` on the pay-per-token
+platform); a sub-agent it names no model for stays on K3.1 Pro. A `[subagent]`
+section of yours replaces this pool, and `default_model = "primary"` alone turns
+it off.
+
+Every other session without the section has no `model` parameter at all.
 
 ## Stopped turns
 

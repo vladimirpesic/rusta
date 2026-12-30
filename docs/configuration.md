@@ -227,9 +227,12 @@ output = 4.0
 
 # Models sub-agents may be bound to. Without this section every sub-agent
 # inherits the parent's model, and the delegation tools advertise no `model`
-# parameter at all. `primary` always means "the calling model" and is reserved.
+# parameter at all; only a session on K3.1 Pro may then choose K3.2 Flash (see
+# docs/agents.md). `primary` always means "the calling model" and is reserved.
 [subagent]
 default_model = "fast"
+# How to choose among the models, beyond what each one is for.
+# rule = "When in doubt between two, take the cheaper one."
 
 [subagent.models.fast]
 model = "glm-5.3-flash"

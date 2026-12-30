@@ -270,11 +270,12 @@ has read and that has not changed since, per agent; `edit_file` needs its text t
 match exactly once. Hooks fail open, so a broken script never blocks work, which
 is also why they are not a security boundary.
 
-**Delegation on request.** Sub-agents are launched only when asked for, nest one
-level by default, and inherit the session's permissions, so delegation never
-widens what is allowed or runs up cost unasked. A sub-agent that writes while others do can work in a
-git worktree of its own and merge its work back, and Rusta can run a check it
-must pass, sending it back to fix what fails (see
+**Bounded delegation.** Sub-agents nest one level by default and inherit the
+session's permissions, so delegation never widens what is allowed. The model is
+told what a sub-agent costs and when it pays, and K3.1 Pro, which delegates too
+readily, to launch one only when asked. A sub-agent that writes while others do
+can work in a git worktree of its own and merge its work back, and Rusta can run
+a check it must pass, sending it back to fix what fails (see
 [Worktrees and checks](agents.md#worktrees-and-checks)).
 
 **One portable binary.** TLS is rustls with `ring` and bundled root

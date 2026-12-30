@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_core::{
-    Agent, ExecutableTool, GoalStatus, PermissionMode, ProfileRegistry, ProviderLlm, SkillRegistry,
+    Agent, ExecutableTool, GoalStatus, Llm, PermissionMode, ProfileRegistry, ProviderLlm,
+    SkillRegistry,
+    model_pool::ModelPool,
     tools::builtin::{SkillTool, WebSearchTool},
 };
 use lm_bridge::provider::ThinkingConfig;
@@ -21,6 +23,7 @@ use crate::{
     reload::{ReloadChanges, Snapshot},
     session_store::SessionStore,
     session_title::SessionTitle,
+    subagent_pool::CliModelPool,
 };
 
 /// Options that must be reapplied when rebuilding a `ProviderLlm` at runtime.
@@ -791,6 +794,7 @@ async fn switch_model_provider(
     let model_label = new_provider.model_name().to_string();
     let prices = crate::pricing::Prices::for_session(&ctx.cli, &provider_label, &ctx.config.prices);
 
+    let delegates_when_asked = ctx.llm.delegates_too_readily();
     ctx.llm = Arc::new(ctx.llm_options.build_llm(new_provider));
     ctx.cli
         .switch_to(provider_label.clone(), model_label.clone());
@@ -800,6 +804,31 @@ async fn switch_model_provider(
         agent.set_llm(ctx.llm.clone());
         agent.set_context_budget(window);
         agent.set_pricer(Some(Arc::new(prices)));
+        // A pool the user configured stays; without one, the new model's
+        // vendor may recommend its own.
+        if ctx.config.subagent.is_empty() {
+            let recommended = ctx
+                .config
+                .subagent
+                .or_recommended(&provider_label, &model_label);
+            let pool = CliModelPool::new(&recommended, &ctx.cli, ctx.timeouts)?;
+            agent.set_model_pool(
+                pool.map(|pool| Arc::new(pool) as Arc<dyn ModelPool>),
+                &model_label,
+            );
+        }
+        // The prompt says when to delegate, by the model. The new model reads
+        // it for the first time in any case, so it may as well be current.
+        if ctx.llm.delegates_too_readily() != delegates_when_asked {
+            let built = crate::system_prompt::build(
+                &ctx.cli,
+                &ctx.config,
+                &ctx.profile_registry,
+                ctx.llm.delegates_too_readily(),
+            )?;
+            ctx.instruction_files.clone_from(&built.instruction_files);
+            built.apply(&mut agent);
+        }
     }
 
     sync_native_tool_clients(ctx, &provider_label).await;
@@ -968,7 +997,13 @@ async fn reload_context(ctx: &mut CommandContext) -> Result<String, String> {
         &ctx.config.skill_dirs,
     )
     .map_err(|e| format!("failed to reload skills: {e}"))?;
-    let built = crate::system_prompt::build(&ctx.cli, &ctx.config, &profiles)?;
+    let mut built = crate::system_prompt::build(
+        &ctx.cli,
+        &ctx.config,
+        &profiles,
+        ctx.llm.delegates_too_readily(),
+    )?;
+    let warnings = std::mem::take(&mut built.warnings);
     let changes = ReloadChanges::between(
         &Snapshot {
             instruction_files: &ctx.instruction_files,
@@ -997,16 +1032,12 @@ async fn reload_context(ctx: &mut CommandContext) -> Result<String, String> {
             ctx.skill_registry = Arc::new(skills);
             agent.set_skill_registry(ctx.skill_registry.clone());
         }
-        agent.set_system_prompt(built.text);
-        agent.set_system_prompt_fingerprint(Some(built.fingerprint));
-        agent.set_subagent_prompt(Some(built.subagent_prompt));
-        agent.set_tools_reminder(built.mcp_guidance.as_ref().map(|g| g.reminder.clone()));
-        agent.set_subagent_mcp_guidance(built.mcp_guidance);
+        ctx.instruction_files.clone_from(&built.instruction_files);
+        built.apply(&mut agent);
         if let Some(reminder) = &reminder {
             agent.add_system_reminder(reminder);
         }
     }
-    ctx.instruction_files = built.instruction_files;
 
     let mut reply =
         "Reloaded profiles, skills, project context, MCP servers and the system prompt."
@@ -1026,7 +1057,7 @@ async fn reload_context(ctx: &mut CommandContext) -> Result<String, String> {
     if let Some(note) = mcp.note {
         reply.push_str(&format!("\n{note}"));
     }
-    for warning in built.warnings {
+    for warning in warnings {
         reply.push_str(&format!("\nWarning: {warning}"));
     }
     Ok(reply)
@@ -1550,6 +1581,51 @@ mod tests {
             json!({"mode": "implicit", "ttl": "1h"}),
             "{body}"
         );
+    }
+
+    /// A switch to K3.1 Pro brings its rule on delegating, in the prompt and
+    /// on the `agent` tool, and K3.2 Flash to delegate to; a switch away takes
+    /// both back.
+    #[tokio::test]
+    async fn delegation_follows_the_model_of_a_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = CommandContext::for_test(dir.path()).await;
+        ctx.cli.cwd = dir.path().to_path_buf();
+        ctx.cli.provider = Some("kimi".to_string());
+        ctx.cli.base_url = Some("http://127.0.0.1:9".to_string());
+        ctx.cli.api_key = Some("sk-test".to_string());
+
+        for (model, when_asked) in [
+            ("k3.1-pro", true),
+            ("k3.1-pro-highspeed", true),
+            ("k3.2-flash", false),
+        ] {
+            switch_model_provider(&mut ctx, Some(model.to_string()), None)
+                .await
+                .unwrap();
+            let agent = ctx.agent.lock().await;
+            let registry = agent.next_turn_tool_ctx().tool_registry.unwrap();
+            let tool = registry.lock().unwrap().get("agent").unwrap();
+            let tool = tool.tool_definition();
+            assert_eq!(
+                tool.description.contains("unless the user explicitly asks"),
+                when_asked,
+                "{model}"
+            );
+            let choice = tool.parameters["properties"]["model"]["description"].as_str();
+            let flash = choice.is_some_and(|text| {
+                text.contains("`flash` [k3.2-flash]")
+                    && text.contains(&format!("`primary` (= {model}) [default]"))
+            });
+            assert_eq!(flash, when_asked, "{model}: {choice:?}");
+            assert_eq!(
+                agent.history()[0]
+                    .text_content()
+                    .contains("Do not launch sub-agents"),
+                when_asked,
+                "{model}"
+            );
+        }
     }
 
     /// A session on `model` at a mock Kimi Code host that serves Kimi's

@@ -14,12 +14,17 @@
 //! model = "glm-5.3-flash"
 //! description = "Locating files, reading configs, simple lookups."
 //! ```
+//!
+//! A session on K3.1 Pro has a pool without the section: K3.2 Flash
+//! ([`SubagentConfig::or_recommended`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use agent_core::agent_loop::llm::Llm;
 use agent_core::model_pool::{ModelPool, ModelPoolEntry};
+use lm_bridge::providers::kimi::is_k3_1_pro;
 use lm_bridge::providers::openai_compat::HttpTimeouts;
 use serde::{Deserialize, Serialize};
 
@@ -37,8 +42,8 @@ pub struct SubagentModel {
     /// Provider for this entry. Defaults to the session's provider, so a pool of
     /// same-vendor models needs no repetition.
     pub provider: Option<String>,
-    /// Reasoning effort for this entry. A cheap model at `low` effort is often
-    /// the whole point of routing work to it.
+    /// Reasoning effort for this entry, else the model's own default. A cheap
+    /// model at `low` effort is often the whole point of routing work to it.
     pub reasoning_effort: Option<String>,
 }
 
@@ -48,6 +53,9 @@ pub struct SubagentModel {
 pub struct SubagentConfig {
     /// Alias used when the model names none. `primary` keeps the parent's model.
     pub default_model: Option<String>,
+    /// How to choose among the entries, beyond what each one is for. Rendered
+    /// after them.
+    pub rule: Option<String>,
     /// The pool, keyed by alias. `BTreeMap` so the order the model sees is the
     /// alphabetical order of the aliases rather than whatever the TOML parser
     /// happened to produce — a tool description that reshuffles between runs is
@@ -55,11 +63,43 @@ pub struct SubagentConfig {
     pub models: BTreeMap<String, SubagentModel>,
 }
 
+/// The alias of the K3.2 Flash entry a K3.1 Pro session gets.
+const FLASH: &str = "flash";
+
 impl SubagentConfig {
+    /// This section, or, for a session on Kimi's K3.1 Pro without one, K3.2
+    /// Flash: Kimi recommends that K3.1 Pro plans, divides and reviews the
+    /// work, and K3.2 Flash sub-agents explore, implement and run tests. The
+    /// model chooses it by what it is for; a sub-agent it names no model for
+    /// stays on K3.1 Pro.
+    #[must_use]
+    pub fn or_recommended(&self, provider: &str, model: &str) -> Cow<'_, Self> {
+        if !self.is_empty() || provider != "kimi" || !is_k3_1_pro(model) {
+            return Cow::Borrowed(self);
+        }
+        // Each endpoint names the generation its own way.
+        let flash = if model.to_lowercase().starts_with("kimi-") {
+            "kimi-k3.2-flash"
+        } else {
+            "k3.2-flash"
+        };
+        let entry = SubagentModel {
+            model: flash.to_string(),
+            description: "Exploring a codebase, implementing a well-defined change, running \
+                          tests, and other work that several sub-agents can do side by side."
+                .to_string(),
+            ..Default::default()
+        };
+        Cow::Owned(Self {
+            models: BTreeMap::from([(FLASH.to_string(), entry)]),
+            ..Default::default()
+        })
+    }
+
     /// Whether anything is configured. An empty section is not a pool.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.models.is_empty() && self.default_model.is_none()
+        self.models.is_empty() && self.default_model.is_none() && self.rule.is_none()
     }
 
     /// The entries in the shape `agent-core` wants.
@@ -88,6 +128,7 @@ impl SubagentConfig {
 pub struct CliModelPool {
     entries: Vec<ModelPoolEntry>,
     default_alias: Option<String>,
+    rule: Option<String>,
     models: BTreeMap<String, SubagentModel>,
     /// A snapshot of the session's CLI settings. Each entry overrides the parts
     /// it names — model, provider, effort — and inherits the rest, so a pool of
@@ -97,19 +138,20 @@ pub struct CliModelPool {
 }
 
 impl CliModelPool {
-    /// Build a pool, or `None` when nothing is configured.
+    /// Build a pool, or `None` when there is no model to choose.
     pub fn new(
         config: &SubagentConfig,
         base: &Cli,
         timeouts: HttpTimeouts,
     ) -> Result<Option<Self>, String> {
-        if config.is_empty() {
+        config.validate()?;
+        if config.models.is_empty() {
             return Ok(None);
         }
-        config.validate()?;
         Ok(Some(Self {
             entries: config.entries(),
             default_alias: config.default_model.clone(),
+            rule: config.rule.clone(),
             models: config.models.clone(),
             base: base.clone(),
             timeouts,
@@ -123,7 +165,8 @@ impl CliModelPool {
     /// from [`ModelPool::resolve`] so the inheritance can be tested without
     /// building a provider: an entry's `reasoning_effort` that is parsed but
     /// never reaches the request is invisible at runtime — the sub-agent still
-    /// answers, just at the wrong effort and the wrong price.
+    /// answers, just at the wrong effort and the wrong price. So is the
+    /// session's effort, chosen for its own model, on an entry that names none.
     fn entry_cli(base: &Cli, alias: &str, entry: &SubagentModel) -> Cli {
         let mut cli = base.clone();
         // A pool entry's conversations share their own cache bucket, apart from
@@ -132,9 +175,7 @@ impl CliModelPool {
             cli.session = None;
             cli.run_id = Some(format!("{key}:{alias}"));
         }
-        if let Some(effort) = &entry.reasoning_effort {
-            cli.reasoning_effort = Some(effort.clone());
-        }
+        cli.reasoning_effort.clone_from(&entry.reasoning_effort);
         // A different provider implies a different endpoint and key, so the
         // session's must not carry over — the same reasoning that stops
         // `/provider glm` inheriting a Kimi key.
@@ -153,6 +194,10 @@ impl ModelPool for CliModelPool {
 
     fn default_alias(&self) -> Option<&str> {
         self.default_alias.as_deref()
+    }
+
+    fn rule(&self) -> Option<&str> {
+        self.rule.as_deref()
     }
 
     fn resolve(&self, alias: &str) -> Result<Arc<dyn Llm>, String> {
@@ -280,10 +325,10 @@ mod tests {
         );
     }
 
-    /// An entry that names no effort inherits the session's, rather than
-    /// silently dropping to a provider default.
+    /// An entry that names no effort runs at its model's own default: the
+    /// session's was chosen for the session's model.
     #[test]
-    fn an_entry_without_an_effort_inherits_the_session() {
+    fn an_entry_without_an_effort_leaves_the_sessions_behind() {
         let mut base = session_cli();
         base.reasoning_effort = Some("high".to_string());
         let entry = SubagentModel {
@@ -291,7 +336,35 @@ mod tests {
             ..Default::default()
         };
         let derived = CliModelPool::entry_cli(&base, "fast", &entry);
-        assert_eq!(derived.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(derived.reasoning_effort, None);
+    }
+
+    /// K3.1 Pro may delegate to K3.2 Flash without a `[subagent]` section, by
+    /// the endpoint's name for it; no other session does, and a section of the
+    /// user's replaces it, one that keeps every sub-agent on K3.1 Pro too.
+    #[test]
+    fn k3_1_pro_gets_k3_2_flash_to_delegate_to() {
+        let none = SubagentConfig::default();
+        for (model, flash) in [
+            ("k3.1-pro", "k3.2-flash"),
+            ("k3.1-pro-highspeed", "k3.2-flash"),
+            ("kimi-k3.1-pro", "kimi-k3.2-flash"),
+        ] {
+            let pool = none.or_recommended("kimi", model);
+            assert_eq!(pool.models[FLASH].model, flash);
+            assert_eq!(pool.default_model, None, "{model} itself stays the default");
+        }
+        assert!(none.or_recommended("kimi", "k3.2-flash").is_empty());
+        assert!(none.or_recommended("glm", "glm-5.4").is_empty());
+
+        let primary = config("[subagent]\ndefault_model = \"primary\"\n");
+        let kept = primary.or_recommended("kimi", "k3.1-pro");
+        assert_eq!(*kept, primary);
+        let rule = config("[subagent]\nrule = \"Take the cheap one.\"\n");
+        assert_eq!(*rule.or_recommended("kimi", "k3.1-pro"), rule);
+        let timeouts = HttpTimeouts::idle(std::time::Duration::from_secs(5));
+        let pool = CliModelPool::new(&kept, &session_cli(), timeouts).unwrap();
+        assert!(pool.is_none(), "there is nothing to choose");
     }
 
     /// A pool entry keys its prompt cache apart from the session's, and does so

@@ -654,6 +654,10 @@ impl ChatProvider for KimiChatProvider {
         self.info.dynamic_tools
     }
 
+    fn delegates_too_readily(&self) -> bool {
+        is_k3_1_pro(self.model_name())
+    }
+
     /// Kimi keeps `window − input`: the model is entitled to the whole rest
     /// of the context window when no cap is configured. An unknown window
     /// sends nothing.
@@ -847,6 +851,15 @@ fn cannot_turn_thinking_off(model: &str) -> bool {
         return true;
     }
     k_series_version(&lower).is_some_and(|version| version >= (3, 1))
+}
+
+/// Whether `model` is K3.1 Pro, at either speed: `k3.1-pro` on the Coding
+/// Plan, `kimi-k3.1-pro` on the platform.
+#[must_use]
+pub fn is_k3_1_pro(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    let id = lower.strip_prefix("kimi-").unwrap_or(&lower);
+    matches!(id, "k3.1-pro" | "k3.1-pro-highspeed")
 }
 
 /// The `(major, minor)` a Kimi Code `k` id names: `k3.1-pro` is `(3, 1)`,
@@ -1537,6 +1550,8 @@ mod tests {
             assert_eq!(cannot_turn_thinking_off(model), expected, "{model}");
         }
         assert_eq!(k_series_version("k3.1-pro"), Some((3, 1)));
+        assert!(is_k3_1_pro("k3.1-pro") && is_k3_1_pro("kimi-k3.1-pro-highspeed"));
+        assert!(!is_k3_1_pro("k3.2-flash") && !is_k3_1_pro("k3"));
         assert_eq!(k_series_version("k12.10"), Some((12, 10)));
         assert_eq!(k_series_version("k3-256k"), Some((3, 0)));
         assert_eq!(k_series_version("k3-v1.5"), Some((3, 0)));

@@ -194,6 +194,12 @@ pub trait Llm: Send + Sync {
         false
     }
 
+    /// Whether the model is to use sub-agents only when the user asks. See
+    /// [`lm_bridge::provider::ChatProvider::delegates_too_readily`].
+    fn delegates_too_readily(&self) -> bool {
+        false
+    }
+
     /// One step of a conversation. A reply that finished normally with
     /// reasoning alone ([`Message::is_thinking_only`]) is returned as it is,
     /// for the turn to ask for the answer; a caller that needs the text checks
@@ -355,6 +361,10 @@ impl Llm for ProviderLlm {
 
     fn supports_dynamic_tools(&self) -> bool {
         self.provider.supports_dynamic_tools()
+    }
+
+    fn delegates_too_readily(&self) -> bool {
+        self.provider.delegates_too_readily()
     }
 
     async fn chat(

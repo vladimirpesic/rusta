@@ -10,9 +10,8 @@
 //! The pool is *declarative*: the operator names aliases and describes what each
 //! is for, and those descriptions are rendered into the `agent` and
 //! `agent_swarm` tool descriptions so the model picks by purpose rather than by
-//! model id. Rusta never guesses — with no pool configured, the `model`
-//! parameter is not advertised at all and every sub-agent inherits the
-//! parent.
+//! model id. Without a pool, the `model` parameter is not advertised at all
+//! and every sub-agent inherits the parent.
 
 use std::sync::Arc;
 
@@ -49,6 +48,12 @@ pub trait ModelPool: Send + Sync {
     /// The alias used when the caller names none. `None` means "inherit the
     /// parent", which is also what an empty pool implies.
     fn default_alias(&self) -> Option<&str>;
+
+    /// How to choose among the entries, in the operator's words, beyond what
+    /// each one is for.
+    fn rule(&self) -> Option<&str> {
+        None
+    }
 
     /// Build an LLM for `alias`.
     ///
@@ -134,7 +139,8 @@ fn primary_label(caller_model: &str) -> String {
 ///
 /// Each entry with what it is for, the default first; then `primary`, which
 /// always names the model it binds to, so "stay on what I am running" is
-/// always expressible; then one note on reasoning effort.
+/// always expressible; then a note on reasoning effort, and the pool's own
+/// selection rule.
 #[must_use]
 pub fn describe_parameter(pool: &dyn ModelPool, caller_model: &str) -> String {
     let mut out = String::from(
@@ -161,6 +167,9 @@ pub fn describe_parameter(pool: &dyn ModelPool, caller_model: &str) -> String {
         primary_label(caller_model)
     ));
     out.push_str("\n\nPool entries run at their own reasoning effort, not yours.");
+    if let Some(rule) = pool.rule().map(str::trim).filter(|rule| !rule.is_empty()) {
+        out.push_str(&format!("\n\nSelection rule: {rule}"));
+    }
     out
 }
 
@@ -241,6 +250,7 @@ mod tests {
     struct TestPool {
         entries: Vec<ModelPoolEntry>,
         default_alias: Option<String>,
+        rule: Option<String>,
     }
 
     impl TestPool {
@@ -255,6 +265,7 @@ mod tests {
                     })
                     .collect(),
                 default_alias: default_alias.map(ToString::to_string),
+                rule: None,
             }
         }
     }
@@ -265,6 +276,9 @@ mod tests {
         }
         fn default_alias(&self) -> Option<&str> {
             self.default_alias.as_deref()
+        }
+        fn rule(&self) -> Option<&str> {
+            self.rule.as_deref()
         }
         fn resolve(&self, _alias: &str) -> Result<Arc<dyn Llm>, String> {
             Err("not needed for these tests".to_string())
@@ -388,6 +402,20 @@ mod tests {
         );
     }
 
+    /// The operator's rule for choosing comes last, and not at all when
+    /// blank.
+    #[test]
+    fn the_selection_rule_follows_the_entries() {
+        let mut pool = TestPool::new(&["fast"], None);
+        pool.rule = Some(" Prefer `fast` for lookups.\n".to_string());
+        assert!(
+            describe_parameter(&pool, "m")
+                .ends_with("not yours.\n\nSelection rule: Prefer `fast` for lookups.")
+        );
+        pool.rule = Some("  ".to_string());
+        assert!(!describe_parameter(&pool, "m").contains("Selection rule"));
+    }
+
     /// When the pool has no default, the caller's own model is it.
     #[test]
     fn primary_is_marked_default_when_the_pool_has_none() {
@@ -422,6 +450,7 @@ mod tests {
                 description: String::new(),
             }],
             default_alias: None,
+            rule: None,
         };
         let text = describe_parameter(&pool, "main");
         assert!(text.contains("`bare` [m]"), "{text}");

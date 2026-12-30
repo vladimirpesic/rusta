@@ -47,7 +47,7 @@ pub const EXIT_REMINDER: &str = "## Swarm Mode Ended
 
 Swarm Mode has ended. You are no longer required to follow the Swarm Mode workflow.
 
-The user's next request is likely to be a regular request. agent_swarm is unavailable until the user turns Swarm Mode on again, so do not call it. Handle the request yourself, and launch subagents with agent only if it explicitly asks for them.";
+The user's next request is likely to be a regular request. agent_swarm is unavailable until the user turns Swarm Mode on again, so do not call it. Handle the request yourself; for subagents, the `agent` tool's description applies again.";
 
 /// The first line of each reminder, by which the conversation shows which of
 /// them it saw last.
