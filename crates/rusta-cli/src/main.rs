@@ -93,13 +93,13 @@ fn tracing_filter_directives(rust_log: Option<&str>) -> String {
 ///
 /// Returns `true` for Ctrl+C (SIGINT) — a cancel the user asked for, which
 /// the interruption reminder follows — and `false` for the others, which get
-/// no reminder. `headless`: whether the run answers one prompt.
-async fn interrupt_signal(headless: bool) -> bool {
+/// no reminder.
+async fn interrupt_signal() -> bool {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let hangup = async {
-            if !hangup_ignored(headless)
+            if !hangup_ignored()
                 && let Ok(mut sighup) = signal(SignalKind::hangup())
                 && sighup.recv().await.is_some()
             {
@@ -121,25 +121,49 @@ async fn interrupt_signal(headless: bool) -> bool {
             _ => tracing::warn!("cannot listen for SIGINT/SIGTERM; only Ctrl+C will stop the run"),
         }
     }
-    #[cfg(not(unix))]
-    let _ = headless;
     tokio::signal::ctrl_c().await.ok();
     true
 }
 
 /// Whether Rusta was started with SIGHUP ignored, as `nohup` starts it:
-/// listening for the signal would undo that. Linux tells; elsewhere, it is
-/// assumed of a `headless` run, which is what one starts so.
+/// listening for the signal would undo that. Linux tells in `/proc`; the
+/// other Unix systems, which have none, ask a child shell
+/// ([`sh_survives_hangup`]).
 #[cfg(unix)]
-fn hangup_ignored(headless: bool) -> bool {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
-            // Bit 0 is signal 1, SIGHUP.
-            Some(u64::from_str_radix(mask.trim(), 16).ok()? & 1 == 1)
-        })
-        .unwrap_or(headless)
+fn hangup_ignored() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(ignored) = proc_hangup_ignored() {
+            return ignored;
+        }
+    }
+    sh_survives_hangup()
+}
+
+/// Whether `/proc/self/status` shows SIGHUP ignored; `None` where it cannot
+/// be read, or there is no `/proc`.
+#[cfg(target_os = "linux")]
+fn proc_hangup_ignored() -> Option<bool> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
+    // Bit 0 is signal 1, SIGHUP.
+    Some(u64::from_str_radix(mask.trim(), 16).ok()? & 1 == 1)
+}
+
+/// Whether a child `sh` told to send itself SIGHUP lives through it. A
+/// signal ignored is inherited across `fork` and `exec`, so it does when
+/// Rusta was started ignoring the signal, as `nohup` starts it; a shell that
+/// cannot be run, or dies of something else, counts as not ignored — the
+/// signal is then handled.
+#[cfg(unix)]
+fn sh_survives_hangup() -> bool {
+    agent_core::child_env::std_command("sh")
+        .args(["-c", "kill -s HUP $$"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Install the tracing subscriber.
@@ -672,7 +696,7 @@ async fn main() -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
     tokio::spawn(async move {
-        if interrupt_signal(headless).await {
+        if interrupt_signal().await {
             // Ctrl+C is the user's own cancel: the turn it cuts short is
             // followed by the interruption reminder. A signal from elsewhere
             // is not, and neither is a limit or a programmatic abort.
@@ -923,6 +947,44 @@ fn tool_output_policy(
     ToolOutputPolicy::new(max_chars, root.join(dir_name))
         .with_read_max_chars(read_max_chars)
         .with_image_byte_budget(image_byte_budget)
+}
+
+/// The probe the Unixes without `/proc` ask whether SIGHUP was ignored: run
+/// again in a shell that ignores the signal before `exec`, as `nohup` runs a
+/// command, the test sees what a `nohup`ed Rusta would.
+#[cfg(all(test, unix))]
+mod hangup_tests {
+    use super::sh_survives_hangup;
+
+    #[test]
+    fn the_probe_sees_a_hangup_ignored_before_exec() {
+        const CHILD: &str = "RUSTA_TEST_HANGUP_IGNORED";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(
+                sh_survives_hangup(),
+                "a child of an ignored SIGHUP must live through it"
+            );
+            return;
+        }
+        let exe = std::env::current_exe().expect("the test's own binary");
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("trap '' HUP; exec \"$0\" \"$@\"")
+            .arg(&exe)
+            .args([
+                "--exact",
+                "hangup_tests::the_probe_sees_a_hangup_ignored_before_exec",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("sh runs");
+        assert!(
+            output.status.success(),
+            "the child test failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[cfg(test)]
