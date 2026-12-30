@@ -129,9 +129,10 @@ and `task_stop` do not know such a process: a server started with
 `run_in_background` is one the agent can check, read and stop.
 
 When Rusta exits, however it does — the run ends or fails, `Ctrl+C`, SIGTERM, a
-closed terminal — it ends what its commands still run: background tasks, and
-what finished commands left running. Each gets SIGTERM and, two seconds later,
-SIGKILL. To let what finished commands left running go on after Rusta, set
+closed terminal (unless Rusta was started to ignore SIGHUP, as `nohup` starts
+it) — it ends what its commands still run: background tasks, and what finished
+commands left running. Each gets SIGTERM and, two seconds later, SIGKILL. To
+let what finished commands left running go on after Rusta, set
 `keep_processes_on_exit = true` (`--keep-processes-on-exit`,
 `RUSTA_KEEP_PROCESSES_ON_EXIT`). Background tasks end either way, as Rusta is
 what reads their output. On Windows, which has no process groups, what a
